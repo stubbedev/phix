@@ -1,8 +1,6 @@
 module github.com/stubbedev/phix
 
-go 1.27.1
-
-toolchain go1.27.4
+go 1.27.5
 
 require (
 	github.com/coreos/go-systemd/v22 v22.7.0
@@ -10,9 +8,9 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.48.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
 )
 
 require (

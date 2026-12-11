@@ -20,7 +20,7 @@
         );
       };
 
-      vendorHash = "sha256-c4tZeftQtP3k+AZKRDTd4wCdYngpZH65EakO6wvAdLE=";
+      vendorHash = "sha256-w9Rhr4EG0LX5ZJa+lrziNCOnmFm9fSQFg9Usqc+AKE8=";
 
       env.CGO_ENABLED = 0;
 
