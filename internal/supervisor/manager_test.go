@@ -1,11 +1,14 @@
 package supervisor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -468,6 +471,12 @@ func TestListenNetworks(t *testing.T) {
 	}
 	for _, spec := range cases {
 		l, err := listenOne(spec, cfg)
+		if spec.Network == unit.NetworkUnixSeqPacket && runtime.GOOS == "darwin" {
+			if !errors.Is(err, syscall.EPROTONOSUPPORT) {
+				t.Errorf("%s %s on darwin: %v, want %v", spec.Network, spec, err, syscall.EPROTONOSUPPORT)
+			}
+			continue
+		}
 		if err != nil {
 			t.Errorf("%s %s: %v", spec.Network, spec, err)
 			continue
