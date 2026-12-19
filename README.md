@@ -198,11 +198,15 @@ unit that runs `termux-wake-lock`.
 It also fills the other gaps nix-on-droid leaves next to a systemd host:
 `XDG_RUNTIME_DIR` defaults to `/tmp/runtime-<user>` (nix-on-droid sets none),
 and `systemctl --user` and `journalctl --user` are provided for scripts and
-habits (`start`, `stop`, `restart`, `try-restart`, `reload`, `status`,
-`is-active`, `is-enabled`, `is-failed`, `is-system-running`, `cat`,
-`daemon-reload`, `reset-failed`; `journalctl -u <unit> [-f] [-n N] [-o cat]`).
-`enable` and `disable` are refused: units are enabled declaratively through
-home-manager's `Install.WantedBy`.
+habits (`start`, `stop`, `restart`, `reload`, `try-restart` with its aliases
+`condrestart` and `try-reload-or-restart`, `reload-or-restart`, `status`,
+`list-units`, `list-timers`, `list-sockets`, `is-active`, `is-failed`,
+`is-enabled`, `is-system-running`, `daemon-reload`, `reset-failed`, `cat`;
+`journalctl -u <unit> [-f] [-n N] [-o cat]`, where `-f` without `-n` starts
+with the last 10 lines). Shell completion offers the verbs and unit names.
+`enable`, `disable`, `mask`, `unmask`, `link`, `reenable` and `preset` are
+refused: units are enabled declaratively through home-manager's
+`Install.WantedBy`.
 
 Logs go to `$XDG_STATE_HOME/phix/services/logs/<unit>.log`, one timestamped
 line per output line (UTC). Each log rotates once at 1 MiB. Persistent timer
