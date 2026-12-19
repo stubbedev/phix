@@ -2,15 +2,14 @@
 
 package supervisor
 
-import "errors"
+import (
+	"errors"
 
-const (
-	ioBestEffort      = 2
-	ioDefaultPriority = 4
+	"github.com/stubbedev/phix/internal/unit"
 )
 
-func setIOPriority(class, _ int) error {
-	if class == 0 {
+func setIOPriority(class unit.IOClass, _ int) error {
+	if class == unit.IOClassNone {
 		return nil
 	}
 	return errors.New("IO scheduling classes are only supported on Linux")

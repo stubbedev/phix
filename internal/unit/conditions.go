@@ -36,7 +36,7 @@ func CheckConditions(conds []Condition, env Env, host Host) (bool, string) {
 func (c Condition) describe() string {
 	neg := ""
 	if c.Negate {
-		neg = "!"
+		neg = conditionNegate
 	}
 	return fmt.Sprintf("%s=%s%s", c.Key, neg, c.Arg)
 }

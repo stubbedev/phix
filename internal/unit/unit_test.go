@@ -296,7 +296,7 @@ Description=Periodic mail sync
 		t.Fatal("srv-daemon.service was not loaded")
 	}
 	s := srv.Service
-	if s.Restart != RestartOnFailure || s.RestartDelay != 7*time.Second || s.Type != Simple || *s.IOSchedulingClass != 3 {
+	if s.Restart != RestartOnFailure || s.RestartDelay != 7*time.Second || s.Type != Simple || *s.IOSchedulingClass != IOClassIdle {
 		t.Errorf("srv-daemon service = %+v, want on-failure, 7s from the drop-in, simple, idle IO class", s)
 	}
 	if got := s.Environment[1].Value; got != filepath.Join(tr.host.Home, ".config") {

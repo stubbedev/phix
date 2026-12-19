@@ -61,7 +61,7 @@ func selfExecutable() (string, error) {
 
 func (a *App) serviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "service",
+		Use:   supervisor.CommandService,
 		Short: "Run home-manager's systemd user units on Android, where no systemd runs",
 		Long: `Run home-manager's systemd user units on Android, where no systemd runs.
 
@@ -135,7 +135,7 @@ func (a *App) completeUnits(_ *cobra.Command, _ []string, _ string) ([]cobra.Com
 func (a *App) serviceStatusCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use:               "status [unit...]",
+		Use:               string(supervisor.OpStatus) + " [unit...]",
 		Short:             "Show every unit, or the given units in detail with their recent log",
 		ValidArgsFunction: a.completeUnits,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -255,7 +255,7 @@ func writeUnitDetail(p ui.Printer, s supervisor.UnitStatus, logs []string, now t
 		loaded = "builtin"
 	}
 	if s.Wanted {
-		loaded += "; wanted by default.target"
+		loaded += "; wanted by " + unit.DefaultTarget.String()
 	}
 	field("Loaded", loaded)
 	if len(s.Ignored) > 0 {
@@ -435,7 +435,7 @@ func (a *App) serviceDownCmd() *cobra.Command {
 
 func (a *App) serviceSyncCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "sync",
+		Use:   string(supervisor.OpSync),
 		Short: "Apply the current units: restart changed, stop removed, start new",
 		Long: `Re-read the unit files and apply them the way sd-switch does for systemd:
 units whose files changed are restarted (or reloaded, or kept, by
@@ -515,7 +515,7 @@ func (a *App) serviceSuperviseCmd() *cobra.Command {
 		execPath []string
 	)
 	cmd := &cobra.Command{
-		Use:    "supervise",
+		Use:    supervisor.CommandSupervise,
 		Short:  "Run the supervisor in the foreground",
 		Hidden: true,
 		Args:   noArgs,
@@ -535,8 +535,8 @@ func (a *App) serviceSuperviseCmd() *cobra.Command {
 			return supervisor.Supervise(cmd.Context(), layout, supervisor.Program{Executable: self, ExecPath: execPath}, os.Environ(), ready)
 		},
 	}
-	cmd.Flags().IntVar(&readyFD, "ready-fd", 0, "file descriptor to report readiness on")
-	cmd.Flags().StringArrayVar(&execPath, "exec-path", nil, "directory searched for bare executable names after the unit's PATH")
+	cmd.Flags().IntVar(&readyFD, supervisor.FlagReadyFD, 0, "file descriptor to report readiness on")
+	cmd.Flags().StringArrayVar(&execPath, supervisor.FlagExecPath, nil, "directory searched for bare executable names after the unit's PATH")
 	return cmd
 }
 
@@ -545,7 +545,7 @@ func (a *App) serviceExecCmd() *cobra.Command {
 	var umask string
 	var listenPID bool
 	cmd := &cobra.Command{
-		Use:    "exec [flags] -- <path> <argv0> [args...]",
+		Use:    supervisor.CommandExec + " [flags] -- <path> <argv0> [args...]",
 		Short:  "Apply process attributes and exec a unit's command",
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -554,29 +554,30 @@ func (a *App) serviceExecCmd() *cobra.Command {
 			}
 			spec := supervisor.ExecSpec{ListenPID: listenPID}
 			flags := cmd.Flags()
-			if flags.Changed("nice") {
+			if flags.Changed(supervisor.FlagNice) {
 				spec.Nice = &nice
 			}
-			if flags.Changed("io-class") {
-				spec.IOClass = &ioClass
+			if flags.Changed(supervisor.FlagIOClass) {
+				class := unit.IOClass(ioClass)
+				spec.IOClass = &class
 			}
-			if flags.Changed("io-priority") {
+			if flags.Changed(supervisor.FlagIOPriority) {
 				spec.IOPriority = &ioPriority
 			}
-			if flags.Changed("umask") {
+			if flags.Changed(supervisor.FlagUMask) {
 				mask, err := unit.ParseUMask(umask)
 				if err != nil {
-					return usage.Errorf("--umask: %w", err)
+					return usage.Errorf("--%s: %w", supervisor.FlagUMask, err)
 				}
 				spec.UMask = &mask
 			}
 			return supervisor.Exec(spec, args[0], args[1:])
 		},
 	}
-	cmd.Flags().IntVar(&nice, "nice", 0, "nice value")
-	cmd.Flags().IntVar(&ioClass, "io-class", 0, "IO scheduling class")
-	cmd.Flags().IntVar(&ioPriority, "io-priority", 0, "IO scheduling priority")
-	cmd.Flags().StringVar(&umask, "umask", "", "octal umask")
-	cmd.Flags().BoolVar(&listenPID, "listen-pid", false, "set LISTEN_PID to this process for socket activation")
+	cmd.Flags().IntVar(&nice, supervisor.FlagNice, 0, "nice value")
+	cmd.Flags().IntVar(&ioClass, supervisor.FlagIOClass, 0, "IO scheduling class")
+	cmd.Flags().IntVar(&ioPriority, supervisor.FlagIOPriority, 0, "IO scheduling priority")
+	cmd.Flags().StringVar(&umask, supervisor.FlagUMask, "", "octal umask")
+	cmd.Flags().BoolVar(&listenPID, supervisor.FlagListenPID, false, "set LISTEN_PID to this process for socket activation")
 	return cmd
 }

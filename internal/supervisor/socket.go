@@ -283,8 +283,8 @@ func (m *Manager) socketFiles(st *state) ([]*os.File, []string) {
 
 func listenEnv(env unit.Env, names []string) unit.Env {
 	env = env.Clone()
-	delete(env, "LISTEN_PID")
-	env["LISTEN_FDS"] = strconv.Itoa(len(names))
-	env["LISTEN_FDNAMES"] = strings.Join(names, ":")
+	delete(env, envListenPID)
+	env[envListenFDs] = strconv.Itoa(len(names))
+	env[envListenFDNames] = strings.Join(names, listenFDNamesSep)
 	return env
 }

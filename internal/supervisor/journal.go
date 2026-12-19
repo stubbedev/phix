@@ -20,6 +20,9 @@ const (
 	maxLineLength  = 16 << 10
 	subscriberSlot = 256
 	timeLayout     = "2006-01-02T15:04:05.000Z07:00"
+	logSuffix      = ".log"
+	rotatedSuffix  = ".1"
+	logMode        = 0o600
 )
 
 type Journal struct {
@@ -33,7 +36,7 @@ func NewJournal(dir string, now func() time.Time) *Journal {
 	return &Journal{dir: dir, now: now, subs: map[string]map[chan string]struct{}{}}
 }
 
-func (j *Journal) path(name string) string { return filepath.Join(j.dir, name+".log") }
+func (j *Journal) path(name string) string { return filepath.Join(j.dir, name+logSuffix) }
 
 func (j *Journal) Append(name, text string) error {
 	line := j.now().UTC().Format(timeLayout) + " " + text
@@ -41,11 +44,11 @@ func (j *Journal) Append(name, text string) error {
 	defer j.mu.Unlock()
 	path := j.path(name)
 	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSize {
-		if err := os.Rename(path, path+".1"); err != nil {
+		if err := os.Rename(path, path+rotatedSuffix); err != nil {
 			return fmt.Errorf("rotating %s: %w", path, err)
 		}
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, logMode)
 	if err != nil {
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -88,7 +91,7 @@ func (j *Journal) Tail(name string, n int) ([]string, error) {
 
 func (j *Journal) tailLocked(name string, n int) ([]string, error) {
 	var lines []string
-	for _, p := range []string{j.path(name) + ".1", j.path(name)} {
+	for _, p := range []string{j.path(name) + rotatedSuffix, j.path(name)} {
 		data, err := os.ReadFile(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

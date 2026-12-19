@@ -127,6 +127,17 @@ var killModeNames = map[string]KillMode{
 	"none":          KillNone,
 }
 
+type IOClass int
+
+const (
+	IOClassNone IOClass = iota
+	IOClassRealtime
+	IOClassBestEffort
+	IOClassIdle
+)
+
+const DefaultIOPriority = 4
+
 type OutputKind int
 
 const (
@@ -190,7 +201,7 @@ type ServiceConfig struct {
 	Stdout                   Output
 	Stderr                   Output
 	Nice                     *int
-	IOSchedulingClass        *int
+	IOSchedulingClass        *IOClass
 	IOSchedulingPriority     *int
 	UMask                    *UMask
 	Directories              Directories

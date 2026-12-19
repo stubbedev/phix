@@ -17,10 +17,18 @@ import (
 const (
 	notifyDatagramMax = 4096
 	notifyNameLength  = 16
+	notifySuffix      = ".sock"
+	notifyTrue        = "1"
+	notifyReady       = "READY"
+	notifyReloading   = "RELOADING"
+	notifyStatus      = "STATUS"
+	notifyStopping    = "STOPPING"
+	notifyErrno       = "ERRNO"
+	notifyMainPID     = "MAINPID"
 )
 
 func (l Layout) notifyPath(name string) string {
-	return filepath.Join(l.NotifyDir(), name+".sock")
+	return filepath.Join(l.NotifyDir(), name+notifySuffix)
 }
 
 type notifier struct {
@@ -80,23 +88,23 @@ func (m *Manager) notified(st *state, msg string) {
 			continue
 		}
 		switch key {
-		case "READY":
-			if value == "1" {
+		case notifyReady:
+			if value == notifyTrue {
 				m.ready(st)
 			}
-		case "RELOADING":
-			if value == "1" && st.active == StateActive {
+		case notifyReloading:
+			if value == notifyTrue && st.active == StateActive {
 				m.setState(st, StateReloading, SubReloadNotify)
 			}
-		case "STATUS":
+		case notifyStatus:
 			st.statusText = value
-		case "STOPPING":
-			if value == "1" {
+		case notifyStopping:
+			if value == notifyTrue {
 				m.ulog(st, "Service reported it is stopping")
 			}
-		case "ERRNO":
+		case notifyErrno:
 			st.statusText = "errno " + value
-		case "MAINPID":
+		case notifyMainPID:
 			m.ulog(st, "Ignoring MAINPID=%s: the main process must stay the one phix started", value)
 		}
 	}

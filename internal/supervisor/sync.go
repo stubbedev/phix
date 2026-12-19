@@ -1,25 +1,15 @@
 package supervisor
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"slices"
-
-	sdunit "github.com/coreos/go-systemd/v22/unit"
 
 	"github.com/stubbedev/phix/internal/unit"
 )
 
 func wanted(set *unit.Set) map[unit.Name]bool {
 	out := map[unit.Name]bool{}
-	root, err := unit.ParseName(unit.DefaultTarget)
-	if err != nil {
-		panic(err)
-	}
-	queue := []unit.Name{root}
+	queue := []unit.Name{unit.DefaultTarget}
 	for len(queue) > 0 {
 		n := queue[0]
 		queue = queue[1:]
@@ -126,30 +116,4 @@ func (m *Manager) sync(done func(changes []Change, failures []string, err error)
 			m.enqueueStart(n, finish(c))
 		}
 	}
-}
-
-func applyManagerConfig(path string, env unit.Env, warn func(string, ...any)) error {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("reading %s: %w", path, err)
-	}
-	opts, err := sdunit.DeserializeOptions(bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("parsing %s: %w", path, err)
-	}
-	for _, o := range opts {
-		if o.Section != "Manager" || (o.Name != "DefaultEnvironment" && o.Name != "ManagerEnvironment") {
-			warn("%s: ignoring [%s] %s=, it has no effect here", path, o.Section, o.Name)
-			continue
-		}
-		vars, err := unit.ParseAssignmentList(o.Value)
-		if err != nil {
-			return fmt.Errorf("%s: %s: %w", path, o.Name, err)
-		}
-		env.Apply(vars)
-	}
-	return nil
 }

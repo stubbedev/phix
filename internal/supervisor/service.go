@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,7 +47,7 @@ func (m *Manager) serviceEnv(st *state) (unit.Env, error) {
 	for _, name := range s.UnsetEnvironment {
 		delete(env, name)
 	}
-	env["INVOCATION_ID"] = strconv.FormatInt(m.now().UnixNano(), 16)
+	env[envInvocationID] = strconv.FormatInt(m.now().UnixNano(), 16)
 	return env, nil
 }
 
@@ -58,26 +59,23 @@ func (m *Manager) makeDirectories(st *state) error {
 		dirs []string
 		env  string
 	}{
-		{h.RuntimeDir, d.Runtime, "RUNTIME_DIRECTORY"},
-		{h.StateHome, d.State, "STATE_DIRECTORY"},
-		{h.CacheHome, d.Cache, "CACHE_DIRECTORY"},
-		{filepath.Join(h.StateHome, "log"), d.Logs, "LOGS_DIRECTORY"},
-		{h.ConfigHome, d.Configuration, "CONFIGURATION_DIRECTORY"},
+		{h.RuntimeDir, d.Runtime, envRuntimeDirs},
+		{h.StateHome, d.State, envStateDirs},
+		{h.CacheHome, d.Cache, envCacheDirs},
+		{h.LogsHome(), d.Logs, envLogsDirs},
+		{h.ConfigHome, d.Configuration, envConfigDirs},
 	} {
-		var paths string
-		for _, rel := range group.dirs {
-			path := filepath.Join(group.base, rel)
-			if err := os.MkdirAll(path, 0o700); err != nil {
-				return fmt.Errorf("creating %s: %w", path, err)
-			}
-			if paths != "" {
-				paths += ":"
-			}
-			paths += path
+		if len(group.dirs) == 0 {
+			continue
 		}
-		if paths != "" {
-			st.env[group.env] = paths
+		paths := make([]string, len(group.dirs))
+		for i, rel := range group.dirs {
+			paths[i] = filepath.Join(group.base, rel)
+			if err := os.MkdirAll(paths[i], privateDirMode); err != nil {
+				return fmt.Errorf("creating %s: %w", paths[i], err)
+			}
 		}
+		st.env[group.env] = strings.Join(paths, directoryListSep)
 	}
 	return nil
 }
@@ -101,14 +99,14 @@ func (m *Manager) startService(st *state) {
 			return
 		}
 		st.notify = n
-		st.env["NOTIFY_SOCKET"] = n.path
+		st.env[envNotifySocket] = n.path
 	}
 	m.setState(st, StateActivating, SubCondition)
 	m.arm(st, s.TimeoutStart, func() {
 		m.ulog(st, "Start operation timed out after %s", s.TimeoutStart)
 		m.failActivation(st, exitStatus{timedOut: true}, fmt.Errorf("%s: start timed out after %s", st.name(), s.TimeoutStart))
 	})
-	m.runSeq(st, s.ExecCondition, "ExecCondition", func(es exitStatus, failed bool) {
+	m.runSeq(st, s.ExecCondition, unit.DirectiveExecCondition, func(es exitStatus, failed bool) {
 		switch {
 		case failed && es.spawnErr == nil && es.signal == 0 && es.code >= 1 && es.code <= 254:
 			m.disarm(st)
@@ -128,7 +126,7 @@ func (m *Manager) startService(st *state) {
 
 func (m *Manager) startPre(st *state) {
 	m.setState(st, StateActivating, SubStartPre)
-	m.runSeq(st, st.u.Service.ExecStartPre, "ExecStartPre", func(es exitStatus, failed bool) {
+	m.runSeq(st, st.u.Service.ExecStartPre, unit.DirectiveExecStartPre, func(es exitStatus, failed bool) {
 		if failed {
 			m.failActivation(st, es, fmt.Errorf("%s: ExecStartPre %s", st.name(), es))
 			return
@@ -183,7 +181,7 @@ func (m *Manager) runOneshot(st *state, cmds []unit.Command) {
 
 func (m *Manager) startPost(st *state) {
 	m.setState(st, StateActivating, SubStartPost)
-	m.runSeq(st, st.u.Service.ExecStartPost, "ExecStartPost", func(es exitStatus, failed bool) {
+	m.runSeq(st, st.u.Service.ExecStartPost, unit.DirectiveExecStartPost, func(es exitStatus, failed bool) {
 		if failed {
 			m.failActivation(st, es, fmt.Errorf("%s: ExecStartPost %s", st.name(), es))
 			return
@@ -336,7 +334,7 @@ func (m *Manager) teardown(st *state, runStop bool, then func()) {
 				st.stopResult = ResultTimeout
 				m.killControl(st)
 			})
-			m.runSeq(st, s.ExecStopPost, "ExecStopPost", func(es exitStatus, failed bool) {
+			m.runSeq(st, s.ExecStopPost, unit.DirectiveExecStopPost, func(es exitStatus, failed bool) {
 				m.disarm(st)
 				if failed && st.stopResult == ResultNone {
 					st.stopResult = es.result()
@@ -354,7 +352,7 @@ func (m *Manager) teardown(st *state, runStop bool, then func()) {
 		st.stopResult = ResultTimeout
 		m.killControl(st)
 	})
-	m.runSeq(st, s.ExecStop, "ExecStop", func(es exitStatus, failed bool) {
+	m.runSeq(st, s.ExecStop, unit.DirectiveExecStop, func(es exitStatus, failed bool) {
 		m.disarm(st)
 		if failed && st.stopResult == ResultNone {
 			st.stopResult = es.result()
@@ -556,7 +554,7 @@ func (m *Manager) spawn(st *state, role string, c unit.Command) (*process, error
 	env := st.env
 	if st.main != nil && role != roleMain {
 		env = env.Clone()
-		env["MAINPID"] = strconv.Itoa(st.main.pid)
+		env[envMainPID] = strconv.Itoa(st.main.pid)
 	}
 	var sockets []*os.File
 	if role == roleMain {
@@ -565,7 +563,7 @@ func (m *Manager) spawn(st *state, role string, c unit.Command) (*process, error
 			sockets, env = files, listenEnv(env, names)
 		}
 	}
-	path, err := lookPath(c.Path, env["PATH"], m.program.ExecPath)
+	path, err := lookPath(c.Path, env[envPath], m.program.ExecPath)
 	if err != nil {
 		return nil, err
 	}
@@ -574,8 +572,8 @@ func (m *Manager) spawn(st *state, role string, c unit.Command) (*process, error
 	attrs := attributes{nice: s.Nice, ioClass: s.IOSchedulingClass, ioPrio: s.IOSchedulingPriority, umask: s.UMask, listenPID: len(sockets) > 0}
 	if attrs.any() {
 		cmdPath = m.program.Executable
-		cmdArgs = append([]string{m.program.Executable, "service", "exec"}, attrs.helperArgs()...)
-		cmdArgs = append(append(cmdArgs, "--", path), argv...)
+		cmdArgs = append([]string{m.program.Executable, CommandService, CommandExec}, attrs.helperArgs()...)
+		cmdArgs = append(append(cmdArgs, argsEnd, path), argv...)
 	}
 	dir := s.WorkingDirectory
 	if dir == "" {
@@ -649,7 +647,7 @@ func (m *Manager) outputs(st *state) (*os.File, *os.File, func(), error) {
 			}
 			journalW = w
 			opened = append(opened, w)
-			go m.journal.Pump(st.name().String(), r, m.reportErr)
+			go m.journal.Pump(st.name().String(), r, reportErr)
 			return w, nil
 		}
 		flags := os.O_WRONLY | os.O_CREATE
@@ -696,7 +694,7 @@ func (m *Manager) reload(st *state, waiter func(error)) {
 		m.arm(st, s.TimeoutStart, func() {
 			m.killControl(st)
 		})
-		m.runSeq(st, s.ExecReload, "ExecReload", func(es exitStatus, failed bool) {
+		m.runSeq(st, s.ExecReload, unit.DirectiveExecReload, func(es exitStatus, failed bool) {
 			m.disarm(st)
 			if st.active == StateReloading {
 				m.setState(st, StateActive, st.runningSub())

@@ -1,0 +1,27 @@
+package supervisor
+
+const (
+	envHome          = "HOME"
+	envUser          = "USER"
+	envLogname       = "LOGNAME"
+	envPath          = "PATH"
+	envConfigHome    = "XDG_CONFIG_HOME"
+	envDataHome      = "XDG_DATA_HOME"
+	envStateHome     = "XDG_STATE_HOME"
+	envCacheHome     = "XDG_CACHE_HOME"
+	envRuntimeDir    = "XDG_RUNTIME_DIR"
+	envManagerPID    = "MANAGERPID"
+	envInvocationID  = "INVOCATION_ID"
+	envMainPID       = "MAINPID"
+	envNotifySocket  = "NOTIFY_SOCKET"
+	envListenPID     = "LISTEN_PID"
+	envListenFDs     = "LISTEN_FDS"
+	envListenFDNames = "LISTEN_FDNAMES"
+	envRuntimeDirs   = "RUNTIME_DIRECTORY"
+	envStateDirs     = "STATE_DIRECTORY"
+	envCacheDirs     = "CACHE_DIRECTORY"
+	envLogsDirs      = "LOGS_DIRECTORY"
+	envConfigDirs    = "CONFIGURATION_DIRECTORY"
+	listenFDNamesSep = ":"
+	directoryListSep = ":"
+)

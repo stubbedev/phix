@@ -7,15 +7,19 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const (
-	readyOK      = "ready"
-	readyRunning = "running"
-	readyTimeout = 2 * time.Minute
+	readyOK          = "ready"
+	readyRunning     = "running"
+	readyErrorPrefix = "error: "
+	readyTimeout     = 2 * time.Minute
+	readyFD          = 3
+	stderrMode       = 0o600
 )
 
 func (c Client) Ping(ctx context.Context) error {
@@ -35,10 +39,10 @@ func Up(ctx context.Context, layout Layout, program Program) (bool, error) {
 }
 
 func spawn(layout Layout, program Program) (bool, error) {
-	if err := os.MkdirAll(layout.State, 0o700); err != nil {
+	if err := os.MkdirAll(layout.State, privateDirMode); err != nil {
 		return false, fmt.Errorf("creating %s: %w", layout.State, err)
 	}
-	stderr, err := os.OpenFile(layout.Stderr(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	stderr, err := os.OpenFile(layout.Stderr(), os.O_WRONLY|os.O_CREATE|os.O_APPEND, stderrMode)
 	if err != nil {
 		return false, fmt.Errorf("opening %s: %w", layout.Stderr(), err)
 	}
@@ -48,9 +52,9 @@ func spawn(layout Layout, program Program) (bool, error) {
 		return false, fmt.Errorf("creating the readiness pipe: %w", err)
 	}
 	defer r.Close()
-	args := []string{program.Executable, "service", "supervise", "--ready-fd", "3"}
+	args := []string{program.Executable, CommandService, CommandSupervise, longFlag(FlagReadyFD), strconv.Itoa(readyFD)}
 	for _, dir := range program.ExecPath {
-		args = append(args, "--exec-path", dir)
+		args = append(args, longFlag(FlagExecPath), dir)
 	}
 	cmd := &exec.Cmd{
 		Path:        program.Executable,
@@ -84,7 +88,7 @@ func spawn(layout Layout, program Program) (bool, error) {
 	case "":
 		return false, fmt.Errorf("the supervisor (pid %d) exited during startup; see %s", pid, layout.Stderr())
 	default:
-		return false, fmt.Errorf("the supervisor failed to start: %s", strings.TrimPrefix(reply, "error: "))
+		return false, fmt.Errorf("the supervisor failed to start: %s", strings.TrimPrefix(reply, readyErrorPrefix))
 	}
 }
 
@@ -95,7 +99,7 @@ func ReadyReporter(f *os.File) func(error) {
 		case errors.Is(err, ErrAlreadyRunning):
 			reply = readyRunning
 		case err != nil:
-			reply = "error: " + strings.ReplaceAll(err.Error(), "\n", " ")
+			reply = readyErrorPrefix + strings.ReplaceAll(err.Error(), "\n", " ")
 		}
 		fmt.Fprintln(f, reply)
 		f.Close()

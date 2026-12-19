@@ -30,6 +30,8 @@ func (h Host) UnitDirs() []string {
 	}
 }
 
+func (h Host) LogsHome() string { return filepath.Join(h.StateHome, "log") }
+
 func (h Host) EnvironmentDir() string { return filepath.Join(h.ConfigHome, "environment.d") }
 
 func (h Host) ManagerConfig() string { return filepath.Join(h.ConfigHome, "systemd", "user.conf") }
@@ -112,7 +114,7 @@ func (s specifiers) value(c byte) (string, error) {
 	case 'E':
 		return h.ConfigHome, nil
 	case 'L':
-		return filepath.Join(h.StateHome, "log"), nil
+		return h.LogsHome(), nil
 	case 'T', 'V':
 		return h.TempDir, nil
 	}

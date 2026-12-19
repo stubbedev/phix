@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"path/filepath"
 	"slices"
@@ -15,56 +16,262 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var ignoredExact = map[string][]string{
-	"Unit": {
-		"Documentation", "SourcePath", "StopWhenUnneeded", "AllowIsolate", "IgnoreOnIsolate",
-		"JobTimeoutSec", "JobRunningTimeoutSec", "CollectMode", "DefaultDependencies",
-	},
-	"Service": {
-		"Slice", "Delegate", "BusName", "NotifyAccess", "WatchdogSec", "WatchdogSignal",
-		"FileDescriptorStoreMax", "FileDescriptorStorePreserve", "OOMPolicy", "OOMScoreAdjust",
-		"SyslogIdentifier", "SyslogFacility", "SyslogLevel", "SyslogLevelPrefix", "LogLevelMax",
-		"LogExtraFields", "LogNamespace", "NoNewPrivileges", "LockPersonality",
-		"MemoryDenyWriteExecute", "KeyringMode", "RemoveIPC", "DevicePolicy", "DeviceAllow",
-		"ReadOnlyPaths", "ReadWritePaths", "InaccessiblePaths", "ExecPaths", "NoExecPaths",
-		"TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths", "AmbientCapabilities",
-		"CapabilityBoundingSet", "SecureBits", "UtmpIdentifier", "UtmpMode", "TasksAccounting",
-		"TasksMax", "Personality", "IgnoreSIGPIPE", "CPUSchedulingPolicy", "CPUSchedulingPriority",
-		"CPUSchedulingResetOnFork", "CPUAffinity", "NUMAPolicy", "NUMAMask", "TimerSlackNSec",
-		"MountFlags", "RuntimeDirectoryMode", "StateDirectoryMode", "CacheDirectoryMode",
-		"LogsDirectoryMode", "ConfigurationDirectoryMode", "RuntimeDirectoryPreserve",
-	},
-	"Timer": {"AccuracySec", "WakeSystem", "OnClockChange", "OnTimezoneChange"},
-	"Socket": {
-		"Backlog", "PassCredentials", "PassSecurity", "PassPacketInfo", "KeepAlive", "KeepAliveTimeSec",
-		"KeepAliveIntervalSec", "KeepAliveProbes", "NoDelay", "Priority", "ReceiveBuffer", "SendBuffer",
-		"IPTOS", "IPTTL", "Mark", "ReusePort", "FreeBind", "Transparent", "Broadcast", "BindIPv6Only",
-		"BindToDevice", "DeferAcceptSec", "TriggerLimitIntervalSec", "TriggerLimitBurst",
-		"PollLimitIntervalSec", "PollLimitBurst", "Timestamping", "SocketUser", "SocketGroup",
-		"SELinuxContextFromNet", "SmackLabel", "SmackLabelIPIn", "SmackLabelIPOut", "Writable",
-		"FlushPending", "MaxConnections", "MaxConnectionsPerSource", "PipeSize", "MessageQueueMaxMessages",
-		"MessageQueueMessageSize", "TimeoutSec",
-	},
+type Section string
+
+const (
+	SectionUnit    Section = "Unit"
+	SectionInstall Section = "Install"
+	SectionService Section = "Service"
+	SectionTimer   Section = "Timer"
+	SectionSocket  Section = "Socket"
+	SectionManager Section = "Manager"
+)
+
+const (
+	DirectiveExecCondition = "ExecCondition"
+	DirectiveExecStartPre  = "ExecStartPre"
+	DirectiveExecStart     = "ExecStart"
+	DirectiveExecStartPost = "ExecStartPost"
+	DirectiveExecReload    = "ExecReload"
+	DirectiveExecStop      = "ExecStop"
+	DirectiveExecStopPost  = "ExecStopPost"
+
+	extensionPrefix  = "X-"
+	conditionPrefix  = "Condition"
+	assertPrefix     = "Assert"
+	conditionTrigger = "|"
+	conditionNegate  = "!"
+	optionalPrefix   = "-"
+	abstractPrefix   = "@"
+	actionNone       = "none"
+	stdinNull        = "null"
+	homeDirectory    = "~"
+)
+
+const (
+	defaultRestartDelay  = 100 * time.Millisecond
+	defaultTimeout       = 90 * time.Second
+	defaultSocketMode    = 0o666
+	defaultDirectoryMode = 0o755
+	maxFDNameLength      = 255
+	maxPort              = 65535
+	minNice, maxNice     = -20, 19
+	maxIOPriority        = 7
+)
+
+type directive func(b *builder, value string) error
+
+type sectionSpec struct {
+	kind            Kind
+	directives      map[string]directive
+	ignored         []string
+	ignoredPrefixes []string
 }
 
-var ignoredPrefixes = map[string][]string{
-	"Service": {
-		"Protect", "Private", "Restrict", "Memory", "CPU", "IO", "Limit", "IPAddress", "IPAccounting",
-		"IPIngress", "IPEgress", "ManagedOOM", "LogRateLimit", "SystemCall", "SocketBind", "Startup",
-		"DefaultMemory",
-	},
-}
-
-func isIgnored(section, key string) bool {
-	if slices.Contains(ignoredExact[section], key) {
-		return true
+func assign[T any](dst *T, value string, parse func(string) (T, error)) error {
+	v, err := parse(value)
+	if err != nil {
+		return err
 	}
-	for _, p := range ignoredPrefixes[section] {
-		if strings.HasPrefix(key, p) {
-			return true
+	*dst = v
+	return nil
+}
+
+func unitField[T any](field func(*Unit) *T, parse func(string) (T, error)) directive {
+	return func(b *builder, value string) error { return assign(field(b.u), value, parse) }
+}
+
+func serviceField[T any](field func(*ServiceConfig) *T, parse func(string) (T, error)) directive {
+	return func(b *builder, value string) error { return assign(field(b.u.Service), value, parse) }
+}
+
+func timerField[T any](field func(*TimerConfig) *T, parse func(string) (T, error)) directive {
+	return func(b *builder, value string) error { return assign(field(b.u.Timer), value, parse) }
+}
+
+func socketField[T any](field func(*SocketConfig) *T, parse func(string) (T, error)) directive {
+	return func(b *builder, value string) error { return assign(field(b.u.Socket), value, parse) }
+}
+
+func unitNames(field func(*Unit) *[]Name) directive {
+	return func(b *builder, value string) error { return b.names(field(b.u), value) }
+}
+
+func commands(field func(*ServiceConfig) *[]Command) directive {
+	return func(b *builder, value string) error { return b.commands(field(b.u.Service), value) }
+}
+
+func directories(field func(*Directories) *[]string) directive {
+	return func(b *builder, value string) error { return b.directories(field(&b.u.Service.Directories), value) }
+}
+
+func timerSpans(field func(*TimerConfig) *[]time.Duration) directive {
+	return func(b *builder, value string) error { return spans(field(b.u.Timer), value) }
+}
+
+func listens(family listenFamily) directive {
+	return func(b *builder, value string) error { return b.listen(family, value) }
+}
+
+func oneOf[T any](names map[string]T, what string) func(string) (T, error) {
+	return func(s string) (T, error) {
+		if v, ok := names[s]; ok {
+			return v, nil
 		}
+		var zero T
+		return zero, fmt.Errorf("%s %q is not supported (supported: %s)", what, s, strings.Join(slices.Sorted(maps.Keys(names)), ", "))
 	}
-	return false
+}
+
+func inRange(lo, hi int) func(string) (*int, error) {
+	return func(s string) (*int, error) { return parseRange(s, lo, hi) }
+}
+
+func noAction(_ *builder, value string) error {
+	if value != "" && value != actionNone {
+		return fmt.Errorf("%q: only %s is supported", value, actionNone)
+	}
+	return nil
+}
+
+var startLimitInterval = unitField(func(u *Unit) *time.Duration { return &u.StartLimit.Interval }, parseTimeout)
+
+var sections = map[Section]sectionSpec{
+	SectionUnit: {
+		directives: map[string]directive{
+			"Description":           (*builder).description,
+			"Wants":                 unitNames(func(u *Unit) *[]Name { return &u.Deps.Wants }),
+			"Requires":              unitNames(func(u *Unit) *[]Name { return &u.Deps.Requires }),
+			"Requisite":             unitNames(func(u *Unit) *[]Name { return &u.Deps.Requisite }),
+			"BindsTo":               unitNames(func(u *Unit) *[]Name { return &u.Deps.BindsTo }),
+			"PartOf":                unitNames(func(u *Unit) *[]Name { return &u.Deps.PartOf }),
+			"Conflicts":             unitNames(func(u *Unit) *[]Name { return &u.Deps.Conflicts }),
+			"After":                 unitNames(func(u *Unit) *[]Name { return &u.Deps.After }),
+			"Before":                unitNames(func(u *Unit) *[]Name { return &u.Deps.Before }),
+			"OnFailure":             unitNames(func(u *Unit) *[]Name { return &u.OnFailure }),
+			"OnSuccess":             unitNames(func(u *Unit) *[]Name { return &u.OnSuccess }),
+			"RefuseManualStart":     unitField(func(u *Unit) *bool { return &u.RefuseManualStart }, parseBool),
+			"RefuseManualStop":      unitField(func(u *Unit) *bool { return &u.RefuseManualStop }, parseBool),
+			"StartLimitIntervalSec": startLimitInterval,
+			"StartLimitInterval":    startLimitInterval,
+			"StartLimitBurst":       unitField(func(u *Unit) *int { return &u.StartLimit.Burst }, parseNonNegative),
+			"FailureAction":         noAction,
+			"SuccessAction":         noAction,
+			"StartLimitAction":      noAction,
+			"X-SwitchMethod":        unitField(func(u *Unit) *SwitchMethod { return &u.SwitchMethod }, oneOf(switchMethodNames, "switch method")),
+		},
+		ignored: []string{
+			"Documentation", "SourcePath", "StopWhenUnneeded", "AllowIsolate", "IgnoreOnIsolate",
+			"JobTimeoutSec", "JobRunningTimeoutSec", "CollectMode", "DefaultDependencies",
+		},
+	},
+	SectionService: {
+		kind: Service,
+		directives: map[string]directive{
+			"Type":                     serviceField(func(s *ServiceConfig) *ServiceType { return &s.Type }, oneOf(serviceTypeNames, "service type")),
+			DirectiveExecCondition:     commands(func(s *ServiceConfig) *[]Command { return &s.ExecCondition }),
+			DirectiveExecStartPre:      commands(func(s *ServiceConfig) *[]Command { return &s.ExecStartPre }),
+			DirectiveExecStart:         commands(func(s *ServiceConfig) *[]Command { return &s.ExecStart }),
+			DirectiveExecStartPost:     commands(func(s *ServiceConfig) *[]Command { return &s.ExecStartPost }),
+			DirectiveExecReload:        commands(func(s *ServiceConfig) *[]Command { return &s.ExecReload }),
+			DirectiveExecStop:          commands(func(s *ServiceConfig) *[]Command { return &s.ExecStop }),
+			DirectiveExecStopPost:      commands(func(s *ServiceConfig) *[]Command { return &s.ExecStopPost }),
+			"RemainAfterExit":          serviceField(func(s *ServiceConfig) *bool { return &s.RemainAfterExit }, parseBool),
+			"Restart":                  serviceField(func(s *ServiceConfig) *RestartPolicy { return &s.Restart }, oneOf(restartPolicyNames, "restart policy")),
+			"RestartSec":               serviceField(func(s *ServiceConfig) *time.Duration { return &s.RestartDelay }, parseTimeout),
+			"RestartPreventExitStatus": exitSet(func(s *ServiceConfig) *ExitSet { return &s.RestartPreventExitStatus }),
+			"RestartForceExitStatus":   exitSet(func(s *ServiceConfig) *ExitSet { return &s.RestartForceExitStatus }),
+			"SuccessExitStatus":        exitSet(func(s *ServiceConfig) *ExitSet { return &s.SuccessExitStatus }),
+			"TimeoutStartSec":          (*builder).timeoutStart,
+			"TimeoutStopSec":           serviceField(func(s *ServiceConfig) *time.Duration { return &s.TimeoutStop }, parseTimeout),
+			"TimeoutSec":               (*builder).timeout,
+			"KillSignal":               serviceField(func(s *ServiceConfig) *syscall.Signal { return &s.KillSignal }, parseSignal),
+			"ReloadSignal":             serviceField(func(s *ServiceConfig) *syscall.Signal { return &s.ReloadSignal }, parseSignal),
+			"SendSIGKILL":              serviceField(func(s *ServiceConfig) *bool { return &s.SendSIGKILL }, parseBool),
+			"KillMode":                 serviceField(func(s *ServiceConfig) *KillMode { return &s.KillMode }, oneOf(killModeNames, "kill mode")),
+			"Environment":              (*builder).environment,
+			"EnvironmentFile":          (*builder).environmentFile,
+			"UnsetEnvironment":         (*builder).unsetEnvironment,
+			"PassEnvironment":          func(*builder, string) error { return nil },
+			"WorkingDirectory":         (*builder).workingDirectory,
+			"StandardInput":            func(_ *builder, value string) error { return standardInput(value) },
+			"StandardOutput":           (*builder).standardOutput,
+			"StandardError":            (*builder).standardError,
+			"Nice":                     serviceField(func(s *ServiceConfig) **int { return &s.Nice }, inRange(minNice, maxNice)),
+			"IOSchedulingClass":        serviceField(func(s *ServiceConfig) **IOClass { return &s.IOSchedulingClass }, parseIOClass),
+			"IOSchedulingPriority":     serviceField(func(s *ServiceConfig) **int { return &s.IOSchedulingPriority }, inRange(0, maxIOPriority)),
+			"UMask":                    serviceField(func(s *ServiceConfig) **UMask { return &s.UMask }, parseUMaskPointer),
+			"RuntimeDirectory":         directories(func(d *Directories) *[]string { return &d.Runtime }),
+			"StateDirectory":           directories(func(d *Directories) *[]string { return &d.State }),
+			"CacheDirectory":           directories(func(d *Directories) *[]string { return &d.Cache }),
+			"LogsDirectory":            directories(func(d *Directories) *[]string { return &d.Logs }),
+			"ConfigurationDirectory":   directories(func(d *Directories) *[]string { return &d.Configuration }),
+		},
+		ignored: []string{
+			"Slice", "Delegate", "BusName", "NotifyAccess", "WatchdogSec", "WatchdogSignal",
+			"FileDescriptorStoreMax", "FileDescriptorStorePreserve", "OOMPolicy", "OOMScoreAdjust",
+			"SyslogIdentifier", "SyslogFacility", "SyslogLevel", "SyslogLevelPrefix", "LogLevelMax",
+			"LogExtraFields", "LogNamespace", "NoNewPrivileges", "LockPersonality",
+			"MemoryDenyWriteExecute", "KeyringMode", "RemoveIPC", "DevicePolicy", "DeviceAllow",
+			"ReadOnlyPaths", "ReadWritePaths", "InaccessiblePaths", "ExecPaths", "NoExecPaths",
+			"TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths", "AmbientCapabilities",
+			"CapabilityBoundingSet", "SecureBits", "UtmpIdentifier", "UtmpMode", "TasksAccounting",
+			"TasksMax", "Personality", "IgnoreSIGPIPE", "CPUSchedulingPolicy", "CPUSchedulingPriority",
+			"CPUSchedulingResetOnFork", "CPUAffinity", "NUMAPolicy", "NUMAMask", "TimerSlackNSec",
+			"MountFlags", "RuntimeDirectoryMode", "StateDirectoryMode", "CacheDirectoryMode",
+			"LogsDirectoryMode", "ConfigurationDirectoryMode", "RuntimeDirectoryPreserve",
+		},
+		ignoredPrefixes: []string{
+			"Protect", "Private", "Restrict", "Memory", "CPU", "IO", "Limit", "IPAddress", "IPAccounting",
+			"IPIngress", "IPEgress", "ManagedOOM", "LogRateLimit", "SystemCall", "SocketBind", "Startup",
+			"DefaultMemory",
+		},
+	},
+	SectionTimer: {
+		kind: Timer,
+		directives: map[string]directive{
+			"OnActiveSec":        timerSpans(func(t *TimerConfig) *[]time.Duration { return &t.OnActive }),
+			"OnBootSec":          timerSpans(func(t *TimerConfig) *[]time.Duration { return &t.OnBoot }),
+			"OnStartupSec":       timerSpans(func(t *TimerConfig) *[]time.Duration { return &t.OnStartup }),
+			"OnUnitActiveSec":    timerSpans(func(t *TimerConfig) *[]time.Duration { return &t.OnUnitActive }),
+			"OnUnitInactiveSec":  timerSpans(func(t *TimerConfig) *[]time.Duration { return &t.OnUnitInactive }),
+			"OnCalendar":         (*builder).onCalendar,
+			"Persistent":         timerField(func(t *TimerConfig) *bool { return &t.Persistent }, parseBool),
+			"RandomizedDelaySec": timerField(func(t *TimerConfig) *time.Duration { return &t.RandomizedDelay }, parseTimeout),
+			"FixedRandomDelay":   timerField(func(t *TimerConfig) *bool { return &t.FixedRandomDelay }, parseBool),
+			"RemainAfterElapse":  timerField(func(t *TimerConfig) *bool { return &t.RemainAfterElapse }, parseBool),
+			"Unit":               (*builder).timerUnit,
+		},
+		ignored: []string{"AccuracySec", "WakeSystem", "OnClockChange", "OnTimezoneChange"},
+	},
+	SectionSocket: {
+		kind: Socket,
+		directives: map[string]directive{
+			"ListenStream":           listens(listenStream),
+			"ListenDatagram":         listens(listenDatagram),
+			"ListenSequentialPacket": listens(listenSeqPacket),
+			"Accept":                 func(_ *builder, value string) error { return refuseAccept(value) },
+			"Service":                (*builder).socketService,
+			"SocketMode":             socketField(func(s *SocketConfig) *fs.FileMode { return &s.SocketMode }, parseMode),
+			"DirectoryMode":          socketField(func(s *SocketConfig) *fs.FileMode { return &s.DirectoryMode }, parseMode),
+			"RemoveOnStop":           socketField(func(s *SocketConfig) *bool { return &s.RemoveOnStop }, parseBool),
+			"FileDescriptorName":     socketField(func(s *SocketConfig) *string { return &s.FDName }, parseFDName),
+		},
+		ignored: []string{
+			"Backlog", "PassCredentials", "PassSecurity", "PassPacketInfo", "KeepAlive", "KeepAliveTimeSec",
+			"KeepAliveIntervalSec", "KeepAliveProbes", "NoDelay", "Priority", "ReceiveBuffer", "SendBuffer",
+			"IPTOS", "IPTTL", "Mark", "ReusePort", "FreeBind", "Transparent", "Broadcast", "BindIPv6Only",
+			"BindToDevice", "DeferAcceptSec", "TriggerLimitIntervalSec", "TriggerLimitBurst",
+			"PollLimitIntervalSec", "PollLimitBurst", "Timestamping", "SocketUser", "SocketGroup",
+			"SELinuxContextFromNet", "SmackLabel", "SmackLabelIPIn", "SmackLabelIPOut", "Writable",
+			"FlushPending", "MaxConnections", "MaxConnectionsPerSource", "PipeSize", "MessageQueueMaxMessages",
+			"MessageQueueMessageSize", "TimeoutSec",
+		},
+	},
+}
+
+func (s sectionSpec) ignores(key string) bool {
+	return slices.Contains(s.ignored, key) || slices.ContainsFunc(s.ignoredPrefixes, func(p string) bool { return strings.HasPrefix(key, p) })
 }
 
 type builder struct {
@@ -81,9 +288,9 @@ func newBuilder(name Name, host Host, local *time.Location) *builder {
 	case Service:
 		u.Service = &ServiceConfig{
 			Type:         Simple,
-			RestartDelay: 100 * time.Millisecond,
-			TimeoutStart: 90 * time.Second,
-			TimeoutStop:  90 * time.Second,
+			RestartDelay: defaultRestartDelay,
+			TimeoutStart: defaultTimeout,
+			TimeoutStop:  defaultTimeout,
 			KillSignal:   syscall.SIGTERM,
 			ReloadSignal: syscall.SIGHUP,
 			SendSIGKILL:  true,
@@ -92,348 +299,202 @@ func newBuilder(name Name, host Host, local *time.Location) *builder {
 	case Timer:
 		u.Timer = &TimerConfig{RemainAfterElapse: true, Unit: name.WithKind(Service)}
 	case Socket:
-		u.Socket = &SocketConfig{Service: name.WithKind(Service), SocketMode: 0o666, DirectoryMode: 0o755, FDName: name.String()}
+		u.Socket = &SocketConfig{Service: name.WithKind(Service), SocketMode: defaultSocketMode, DirectoryMode: defaultDirectoryMode, FDName: name.String()}
 	}
 	return &builder{u: u, spec: specifiers{host: host, name: name}, host: host, local: local}
 }
 
-func (b *builder) apply(section, key, value string) error {
-	if strings.HasPrefix(key, "X-") {
-		if section == "Unit" && key == "X-SwitchMethod" {
-			m, ok := switchMethodNames[value]
-			if !ok {
-				return fmt.Errorf("unknown switch method %q", value)
-			}
-			b.u.SwitchMethod = m
-		}
+func (b *builder) apply(section Section, key, value string) error {
+	if section == SectionInstall || strings.HasPrefix(string(section), extensionPrefix) {
 		return nil
 	}
-	var handled bool
-	var err error
-	switch section {
-	case "Unit":
-		handled, err = b.applyUnit(key, value)
-	case "Install":
-		handled = true
-	case "Service":
-		if b.u.Service == nil {
-			return fmt.Errorf("[Service] section in a %s unit", b.u.Name.Kind())
-		}
-		handled, err = b.applyService(key, value)
-	case "Timer":
-		if b.u.Timer == nil {
-			return fmt.Errorf("[Timer] section in a %s unit", b.u.Name.Kind())
-		}
-		handled, err = b.applyTimer(key, value)
-	case "Socket":
-		if b.u.Socket == nil {
-			return fmt.Errorf("[Socket] section in a %s unit", b.u.Name.Kind())
-		}
-		handled, err = b.applySocket(key, value)
-	default:
+	spec, ok := sections[section]
+	if !ok {
 		return fmt.Errorf("section [%s] is not supported", section)
 	}
-	if err != nil || handled {
-		return err
+	if spec.kind != 0 && spec.kind != b.u.Name.Kind() {
+		return fmt.Errorf("[%s] section in a %s unit", section, b.u.Name.Kind())
 	}
-	if isIgnored(section, key) {
-		id := section + "." + key
-		if !slices.Contains(b.u.Ignored, id) {
-			b.u.Ignored = append(b.u.Ignored, id)
+	if d, ok := spec.directives[key]; ok {
+		return d(b, value)
+	}
+	if section == SectionUnit {
+		if handled, err := b.condition(key, value); handled {
+			return err
 		}
+	}
+	if strings.HasPrefix(key, extensionPrefix) {
 		return nil
 	}
-	return fmt.Errorf("%s= is not supported", key)
+	if !spec.ignores(key) {
+		return fmt.Errorf("%s= is not supported", key)
+	}
+	if id := string(section) + "." + key; !slices.Contains(b.u.Ignored, id) {
+		b.u.Ignored = append(b.u.Ignored, id)
+	}
+	return nil
 }
 
-func (b *builder) applyUnit(key, value string) (bool, error) {
-	u := b.u
-	var err error
-	switch key {
-	case "Description":
-		u.Description, err = b.spec.expand(value)
-	case "Wants":
-		err = b.names(&u.Deps.Wants, value)
-	case "Requires":
-		err = b.names(&u.Deps.Requires, value)
-	case "Requisite":
-		err = b.names(&u.Deps.Requisite, value)
-	case "BindsTo":
-		err = b.names(&u.Deps.BindsTo, value)
-	case "PartOf":
-		err = b.names(&u.Deps.PartOf, value)
-	case "Conflicts":
-		err = b.names(&u.Deps.Conflicts, value)
-	case "After":
-		err = b.names(&u.Deps.After, value)
-	case "Before":
-		err = b.names(&u.Deps.Before, value)
-	case "OnFailure":
-		err = b.names(&u.OnFailure, value)
-	case "OnSuccess":
-		err = b.names(&u.OnSuccess, value)
-	case "RefuseManualStart":
-		u.RefuseManualStart, err = parseBool(value)
-	case "RefuseManualStop":
-		u.RefuseManualStop, err = parseBool(value)
-	case "StartLimitIntervalSec", "StartLimitInterval":
-		u.StartLimit.Interval, err = parseTimeout(value)
-	case "StartLimitBurst":
-		u.StartLimit.Burst, err = parseNonNegative(value)
-	case "FailureAction", "SuccessAction", "StartLimitAction":
-		if value != "" && value != "none" {
-			err = fmt.Errorf("%s=%s: only none is supported", key, value)
+func (b *builder) condition(key, value string) (bool, error) {
+	for _, group := range []struct {
+		prefix string
+		dst    *[]Condition
+	}{{conditionPrefix, &b.u.Conditions}, {assertPrefix, &b.u.Asserts}} {
+		kindName, ok := strings.CutPrefix(key, group.prefix)
+		if !ok {
+			continue
 		}
-	default:
-		cond, isCond, cerr := b.condition(key, value)
-		if !isCond {
-			return false, nil
+		kind, ok := conditionKindNames[kindName]
+		if !ok {
+			return true, fmt.Errorf("%s= is not supported", key)
 		}
-		if cerr != nil {
-			return true, cerr
+		if value == "" {
+			*group.dst = nil
+			return true, nil
 		}
-		switch {
-		case value == "" && strings.HasPrefix(key, "Condition"):
-			u.Conditions = nil
-		case value == "":
-			u.Asserts = nil
-		case strings.HasPrefix(key, "Condition"):
-			u.Conditions = append(u.Conditions, cond)
-		default:
-			u.Asserts = append(u.Asserts, cond)
+		c := Condition{Key: key, Kind: kind}
+		if rest, ok := strings.CutPrefix(value, conditionTrigger); ok {
+			c.Triggered, value = true, rest
 		}
+		if rest, ok := strings.CutPrefix(value, conditionNegate); ok {
+			c.Negate, value = true, rest
+		}
+		arg, err := b.spec.expand(value)
+		if err != nil {
+			return true, err
+		}
+		c.Arg = arg
+		*group.dst = append(*group.dst, c)
+		return true, nil
 	}
-	return true, err
+	return false, nil
 }
 
-func (b *builder) condition(key, value string) (Condition, bool, error) {
-	var kindName string
-	switch {
-	case strings.HasPrefix(key, "Condition"):
-		kindName = strings.TrimPrefix(key, "Condition")
-	case strings.HasPrefix(key, "Assert"):
-		kindName = strings.TrimPrefix(key, "Assert")
-	default:
-		return Condition{}, false, nil
-	}
-	kind, ok := conditionKindNames[kindName]
-	if !ok {
-		return Condition{}, true, fmt.Errorf("%s= is not supported", key)
-	}
-	if value == "" {
-		return Condition{}, true, nil
-	}
-	c := Condition{Key: key, Kind: kind}
-	if strings.HasPrefix(value, "|") {
-		c.Triggered, value = true, value[1:]
-	}
-	if strings.HasPrefix(value, "!") {
-		c.Negate, value = true, value[1:]
-	}
-	arg, err := b.spec.expand(value)
-	if err != nil {
-		return Condition{}, true, err
-	}
-	c.Arg = arg
-	return c, true, nil
+func (b *builder) description(value string) (err error) {
+	b.u.Description, err = b.spec.expand(value)
+	return err
 }
 
-func (b *builder) applyService(key, value string) (bool, error) {
+func exitSet(field func(*ServiceConfig) *ExitSet) directive {
+	return func(b *builder, value string) error { return parseExitSet(field(b.u.Service), value) }
+}
+
+func (b *builder) timeoutStart(value string) error {
+	b.timeoutStartSet = true
+	return assign(&b.u.Service.TimeoutStart, value, parseTimeout)
+}
+
+func (b *builder) timeout(value string) error {
+	if err := b.timeoutStart(value); err != nil {
+		return err
+	}
+	b.u.Service.TimeoutStop = b.u.Service.TimeoutStart
+	return nil
+}
+
+func (b *builder) environment(value string) error {
 	s := b.u.Service
-	var err error
-	switch key {
-	case "Type":
-		t, ok := serviceTypeNames[value]
-		if !ok {
-			return true, fmt.Errorf("service type %q is not supported (supported: simple, exec, oneshot, notify, notify-reload, idle)", value)
-		}
-		s.Type = t
-	case "ExecCondition":
-		err = b.commands(&s.ExecCondition, value)
-	case "ExecStartPre":
-		err = b.commands(&s.ExecStartPre, value)
-	case "ExecStart":
-		err = b.commands(&s.ExecStart, value)
-	case "ExecStartPost":
-		err = b.commands(&s.ExecStartPost, value)
-	case "ExecReload":
-		err = b.commands(&s.ExecReload, value)
-	case "ExecStop":
-		err = b.commands(&s.ExecStop, value)
-	case "ExecStopPost":
-		err = b.commands(&s.ExecStopPost, value)
-	case "RemainAfterExit":
-		s.RemainAfterExit, err = parseBool(value)
-	case "Restart":
-		p, ok := restartPolicyNames[value]
-		if !ok {
-			return true, fmt.Errorf("%q is not a restart policy", value)
-		}
-		s.Restart = p
-	case "RestartSec":
-		s.RestartDelay, err = parseTimeout(value)
-	case "RestartPreventExitStatus":
-		err = parseExitSet(&s.RestartPreventExitStatus, value)
-	case "RestartForceExitStatus":
-		err = parseExitSet(&s.RestartForceExitStatus, value)
-	case "SuccessExitStatus":
-		err = parseExitSet(&s.SuccessExitStatus, value)
-	case "TimeoutStartSec":
-		s.TimeoutStart, err = parseTimeout(value)
-		b.timeoutStartSet = true
-	case "TimeoutStopSec":
-		s.TimeoutStop, err = parseTimeout(value)
-	case "TimeoutSec":
-		s.TimeoutStart, err = parseTimeout(value)
-		s.TimeoutStop = s.TimeoutStart
-		b.timeoutStartSet = true
-	case "KillSignal":
-		s.KillSignal, err = parseSignal(value)
-	case "ReloadSignal":
-		s.ReloadSignal, err = parseSignal(value)
-	case "SendSIGKILL":
-		s.SendSIGKILL, err = parseBool(value)
-	case "KillMode":
-		m, ok := killModeNames[value]
-		if !ok {
-			return true, fmt.Errorf("KillMode=%s is not a kill mode", value)
-		}
-		s.KillMode = m
-	case "Environment":
-		if value == "" {
-			s.Environment = nil
-			break
-		}
-		var vars []Var
-		vars, err = parseAssignments(value, b.spec)
-		s.Environment = append(s.Environment, vars...)
-	case "EnvironmentFile":
-		err = b.environmentFile(value)
-	case "UnsetEnvironment":
-		if value == "" {
-			s.UnsetEnvironment = nil
-			break
-		}
-		var words []string
-		words, err = splitWords(value)
-		s.UnsetEnvironment = append(s.UnsetEnvironment, words...)
-	case "PassEnvironment":
-	case "WorkingDirectory":
-		err = b.workingDirectory(value)
-	case "StandardInput":
-		if value != "null" {
-			err = fmt.Errorf("StandardInput=%s: only null is supported", value)
-		}
-	case "StandardOutput":
-		s.Stdout, err = b.output(value)
-	case "StandardError":
-		s.Stderr, err = b.output(value)
-	case "Nice":
-		s.Nice, err = parseRange(value, -20, 19)
-	case "IOSchedulingClass":
-		s.IOSchedulingClass, err = parseIOClass(value)
-	case "IOSchedulingPriority":
-		s.IOSchedulingPriority, err = parseRange(value, 0, 7)
-	case "UMask":
-		var mask UMask
-		if mask, err = ParseUMask(value); err == nil {
-			s.UMask = &mask
-		}
-	case "RuntimeDirectory":
-		err = b.directories(&s.Directories.Runtime, value)
-	case "StateDirectory":
-		err = b.directories(&s.Directories.State, value)
-	case "CacheDirectory":
-		err = b.directories(&s.Directories.Cache, value)
-	case "LogsDirectory":
-		err = b.directories(&s.Directories.Logs, value)
-	case "ConfigurationDirectory":
-		err = b.directories(&s.Directories.Configuration, value)
-	default:
-		return false, nil
+	if value == "" {
+		s.Environment = nil
+		return nil
 	}
-	return true, err
+	vars, err := parseAssignments(value, b.spec)
+	if err != nil {
+		return err
+	}
+	s.Environment = append(s.Environment, vars...)
+	return nil
 }
 
-func (b *builder) applyTimer(key, value string) (bool, error) {
+func (b *builder) unsetEnvironment(value string) error {
+	s := b.u.Service
+	if value == "" {
+		s.UnsetEnvironment = nil
+		return nil
+	}
+	words, err := splitWords(value)
+	if err != nil {
+		return err
+	}
+	s.UnsetEnvironment = append(s.UnsetEnvironment, words...)
+	return nil
+}
+
+func standardInput(value string) error {
+	if value != stdinNull {
+		return fmt.Errorf("StandardInput=%s: only %s is supported", value, stdinNull)
+	}
+	return nil
+}
+
+func (b *builder) standardOutput(value string) error {
+	return assign(&b.u.Service.Stdout, value, b.output)
+}
+
+func (b *builder) standardError(value string) error {
+	return assign(&b.u.Service.Stderr, value, b.output)
+}
+
+func parseUMaskPointer(s string) (*UMask, error) {
+	m, err := ParseUMask(s)
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (b *builder) onCalendar(value string) error {
 	t := b.u.Timer
-	var err error
-	switch key {
-	case "OnActiveSec":
-		err = spans(&t.OnActive, value)
-	case "OnBootSec":
-		err = spans(&t.OnBoot, value)
-	case "OnStartupSec":
-		err = spans(&t.OnStartup, value)
-	case "OnUnitActiveSec":
-		err = spans(&t.OnUnitActive, value)
-	case "OnUnitInactiveSec":
-		err = spans(&t.OnUnitInactive, value)
-	case "OnCalendar":
-		if value == "" {
-			t.OnCalendar = nil
-			break
-		}
-		var c Calendar
-		c, err = ParseCalendar(value, b.local)
-		t.OnCalendar = append(t.OnCalendar, c)
-	case "Persistent":
-		t.Persistent, err = parseBool(value)
-	case "RandomizedDelaySec":
-		t.RandomizedDelay, err = parseTimeout(value)
-	case "FixedRandomDelay":
-		t.FixedRandomDelay, err = parseBool(value)
-	case "RemainAfterElapse":
-		t.RemainAfterElapse, err = parseBool(value)
-	case "Unit":
-		var expanded string
-		if expanded, err = b.spec.expand(value); err == nil {
-			t.Unit, err = ParseName(expanded)
-		}
-	default:
-		return false, nil
+	if value == "" {
+		t.OnCalendar = nil
+		return nil
 	}
-	return true, err
+	c, err := ParseCalendar(value, b.local)
+	if err != nil {
+		return err
+	}
+	t.OnCalendar = append(t.OnCalendar, c)
+	return nil
 }
 
-func (b *builder) applySocket(key, value string) (bool, error) {
-	s := b.u.Socket
-	var err error
-	switch key {
-	case "ListenStream":
-		err = b.listen(listenStream, value)
-	case "ListenDatagram":
-		err = b.listen(listenDatagram, value)
-	case "ListenSequentialPacket":
-		err = b.listen(listenSeqPacket, value)
-	case "Accept":
-		var accept bool
-		if accept, err = parseBool(value); err == nil && accept {
-			err = errors.New("one service instance per connection (Accept=yes) is not supported")
-		}
-	case "Service":
-		var expanded string
-		if expanded, err = b.spec.expand(value); err == nil {
-			s.Service, err = ParseName(expanded)
-		}
-		if err == nil && s.Service.Kind() != Service {
-			err = fmt.Errorf("%s is not a service unit", s.Service)
-		}
-	case "SocketMode":
-		s.SocketMode, err = parseMode(value)
-	case "DirectoryMode":
-		s.DirectoryMode, err = parseMode(value)
-	case "RemoveOnStop":
-		s.RemoveOnStop, err = parseBool(value)
-	case "FileDescriptorName":
-		if value == "" || len(value) > 255 || strings.ContainsAny(value, ": \t\n") {
-			err = fmt.Errorf("file descriptor name %q is not valid", value)
-		}
-		s.FDName = value
-	default:
-		return false, nil
+func (b *builder) unitName(value string) (Name, error) {
+	expanded, err := b.spec.expand(value)
+	if err != nil {
+		return Name{}, err
 	}
-	return true, err
+	return ParseName(expanded)
+}
+
+func (b *builder) timerUnit(value string) error { return assign(&b.u.Timer.Unit, value, b.unitName) }
+
+func (b *builder) socketService(value string) error {
+	n, err := b.unitName(value)
+	if err != nil {
+		return err
+	}
+	if n.Kind() != Service {
+		return fmt.Errorf("%s is not a service unit", n)
+	}
+	b.u.Socket.Service = n
+	return nil
+}
+
+func refuseAccept(value string) error {
+	accept, err := parseBool(value)
+	if err != nil {
+		return err
+	}
+	if accept {
+		return errors.New("one service instance per connection (Accept=yes) is not supported")
+	}
+	return nil
+}
+
+func parseFDName(value string) (string, error) {
+	if value == "" || len(value) > maxFDNameLength || strings.ContainsAny(value, ": \t\n") {
+		return "", fmt.Errorf("file descriptor name %q is not valid", value)
+	}
+	return value, nil
 }
 
 type listenFamily struct {
@@ -460,14 +521,14 @@ func (b *builder) listen(family listenFamily, value string) error {
 	case filepath.IsAbs(addr):
 		s.Listen = append(s.Listen, Listen{Network: family.unix, Address: filepath.Clean(addr)})
 		return nil
-	case strings.HasPrefix(addr, "@"):
+	case strings.HasPrefix(addr, abstractPrefix):
 		return fmt.Errorf("abstract socket %q is not supported", addr)
 	case family.inet == 0:
 		return fmt.Errorf("sequential packet socket %q must be a unix path", addr)
 	}
 	if port, perr := strconv.Atoi(addr); perr == nil {
-		if port < 1 || port > 65535 {
-			return fmt.Errorf("port %d is outside 1..65535", port)
+		if port < 1 || port > maxPort {
+			return fmt.Errorf("port %d is outside 1..%d", port, maxPort)
 		}
 		addr = ":" + addr
 	} else if _, _, serr := net.SplitHostPort(addr); serr != nil {
@@ -530,9 +591,7 @@ func (b *builder) environmentFile(value string) error {
 		return nil
 	}
 	f := EnvironmentFile{}
-	if strings.HasPrefix(value, "-") {
-		f.Optional, value = true, value[1:]
-	}
+	value, f.Optional = strings.CutPrefix(value, optionalPrefix)
 	path, err := b.spec.expand(value)
 	if err != nil {
 		return err
@@ -547,13 +606,12 @@ func (b *builder) environmentFile(value string) error {
 
 func (b *builder) workingDirectory(value string) error {
 	s := b.u.Service
-	s.WorkingDirectoryOptional = strings.HasPrefix(value, "-")
-	value = strings.TrimPrefix(value, "-")
+	value, s.WorkingDirectoryOptional = strings.CutPrefix(value, optionalPrefix)
 	switch value {
 	case "":
 		s.WorkingDirectory = ""
 		return nil
-	case "~":
+	case homeDirectory:
 		s.WorkingDirectory = b.host.Home
 		return nil
 	}
@@ -568,32 +626,43 @@ func (b *builder) workingDirectory(value string) error {
 	return nil
 }
 
+var outputNames = map[string]OutputKind{
+	"journal":         OutputJournal,
+	"journal+console": OutputJournal,
+	"syslog":          OutputJournal,
+	"syslog+console":  OutputJournal,
+	"inherit":         OutputInherit,
+	"null":            OutputNull,
+}
+
+var outputPathPrefixes = []struct {
+	prefix string
+	kind   OutputKind
+}{{"file:", OutputFile}, {"append:", OutputAppend}, {"truncate:", OutputTruncate}}
+
 func (b *builder) output(value string) (Output, error) {
-	switch value {
-	case "journal", "journal+console", "syslog", "syslog+console":
-		return Output{Kind: OutputJournal}, nil
-	case "inherit":
-		return Output{Kind: OutputInherit}, nil
-	case "null":
-		return Output{Kind: OutputNull}, nil
+	if kind, ok := outputNames[value]; ok {
+		return Output{Kind: kind}, nil
 	}
-	kinds := []struct {
-		prefix string
-		kind   OutputKind
-	}{{"file:", OutputFile}, {"append:", OutputAppend}, {"truncate:", OutputTruncate}}
-	for _, k := range kinds {
-		if raw, ok := strings.CutPrefix(value, k.prefix); ok {
-			path, err := b.spec.expand(raw)
-			if err != nil {
-				return Output{}, err
-			}
-			if !filepath.IsAbs(path) {
-				return Output{}, fmt.Errorf("output path %q is not absolute", path)
-			}
-			return Output{Kind: k.kind, Path: path}, nil
+	for _, k := range outputPathPrefixes {
+		raw, ok := strings.CutPrefix(value, k.prefix)
+		if !ok {
+			continue
 		}
+		path, err := b.spec.expand(raw)
+		if err != nil {
+			return Output{}, err
+		}
+		if !filepath.IsAbs(path) {
+			return Output{}, fmt.Errorf("output path %q is not absolute", path)
+		}
+		return Output{Kind: k.kind, Path: path}, nil
 	}
-	return Output{}, fmt.Errorf("output %q is not supported (supported: journal, inherit, null, file:PATH, append:PATH, truncate:PATH)", value)
+	supported := slices.Sorted(maps.Keys(outputNames))
+	for _, k := range outputPathPrefixes {
+		supported = append(supported, k.prefix+"PATH")
+	}
+	return Output{}, fmt.Errorf("output %q is not supported (supported: %s)", value, strings.Join(supported, ", "))
 }
 
 func (b *builder) directories(dst *[]string, value string) error {
@@ -658,13 +727,24 @@ func parseRange(s string, lo, hi int) (*int, error) {
 	return &n, nil
 }
 
-var ioClassNames = map[string]int{"none": 0, "realtime": 1, "best-effort": 2, "idle": 3}
+var ioClassNames = [...]string{
+	IOClassNone:       "none",
+	IOClassRealtime:   "realtime",
+	IOClassBestEffort: "best-effort",
+	IOClassIdle:       "idle",
+}
 
-func parseIOClass(s string) (*int, error) {
-	if n, ok := ioClassNames[s]; ok {
-		return &n, nil
+func parseIOClass(s string) (*IOClass, error) {
+	n := slices.Index(ioClassNames[:], s)
+	if n < 0 {
+		p, err := parseRange(s, 0, len(ioClassNames)-1)
+		if err != nil {
+			return nil, err
+		}
+		n = *p
 	}
-	return parseRange(s, 0, 3)
+	class := IOClass(n)
+	return &class, nil
 }
 
 func parseSignal(s string) (syscall.Signal, error) {

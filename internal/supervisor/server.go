@@ -56,7 +56,7 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 	}
 	defer func() {
 		if err := os.Remove(layout.Socket()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "phix supervisor: removing %s: %v\n", layout.Socket(), err)
+			reportErr(fmt.Errorf("removing %s: %w", layout.Socket(), err))
 		}
 	}()
 	if err := os.Chmod(layout.Socket(), 0o600); err != nil {
@@ -73,13 +73,9 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 	go m.loop()
 	m.post(func() {
 		m.slog("started (pid %d), %d units loaded, %d failed to load", os.Getpid(), len(m.set.Units), len(m.set.Errors))
-		root, err := unit.ParseName(unit.DefaultTarget)
-		if err != nil {
-			panic(err)
-		}
-		m.enqueueStart(root, func(err error) {
+		m.enqueueStart(unit.DefaultTarget, func(err error) {
 			if err != nil {
-				m.slog("starting %s: %v", root, err)
+				m.slog("starting %s: %v", unit.DefaultTarget, err)
 			}
 		})
 	})
@@ -108,7 +104,7 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 func (m *Manager) serve(conn net.Conn) {
 	defer func() {
 		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			m.reportErr(fmt.Errorf("closing a client connection: %w", err))
+			reportErr(fmt.Errorf("closing a client connection: %w", err))
 		}
 	}()
 	enc := json.NewEncoder(conn)

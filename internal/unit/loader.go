@@ -18,17 +18,28 @@ import (
 	sdunit "github.com/coreos/go-systemd/v22/unit"
 )
 
-const DefaultTarget = "default.target"
+const (
+	defaultTarget = "default.target"
+	basicTarget   = "basic.target"
+	socketsTarget = "sockets.target"
+	timersTarget  = "timers.target"
+	pathsTarget   = "paths.target"
+
+	wantsSuffix    = ".wants"
+	requiresSuffix = ".requires"
+	dropInSuffix   = ".d"
+	ConfSuffix     = ".conf"
+)
 
 var builtinTargets = map[string]Deps{
-	"default.target": {Requires: mustNames("basic.target"), After: mustNames("basic.target")},
-	"basic.target": {
-		Wants: mustNames("sockets.target", "timers.target", "paths.target"),
-		After: mustNames("sockets.target", "timers.target", "paths.target"),
+	defaultTarget: {Requires: mustNames(basicTarget), After: mustNames(basicTarget)},
+	basicTarget: {
+		Wants: mustNames(socketsTarget, timersTarget, pathsTarget),
+		After: mustNames(socketsTarget, timersTarget, pathsTarget),
 	},
-	"sockets.target":                {},
-	"timers.target":                 {},
-	"paths.target":                  {},
+	socketsTarget:                   {},
+	timersTarget:                    {},
+	pathsTarget:                     {},
 	"shutdown.target":               {},
 	"exit.target":                   {},
 	"graphical-session.target":      {},
@@ -44,6 +55,8 @@ var builtinTargets = map[string]Deps{
 	"remote-fs.target":              {},
 	"systemd-tmpfiles-setup.target": {},
 }
+
+var DefaultTarget = mustNames(defaultTarget)[0]
 
 func mustNames(names ...string) []Name {
 	out := make([]Name, len(names))
@@ -118,11 +131,11 @@ func (idx index) add(dir, name string) error {
 		return nil
 	}
 	switch {
-	case strings.HasSuffix(name, ".wants"):
-		return idx.members(idx.wants, strings.TrimSuffix(name, ".wants"), path)
-	case strings.HasSuffix(name, ".requires"):
-		return idx.members(idx.requires, strings.TrimSuffix(name, ".requires"), path)
-	case strings.HasSuffix(name, ".d"):
+	case strings.HasSuffix(name, wantsSuffix):
+		return idx.members(idx.wants, strings.TrimSuffix(name, wantsSuffix), path)
+	case strings.HasSuffix(name, requiresSuffix):
+		return idx.members(idx.requires, strings.TrimSuffix(name, requiresSuffix), path)
+	case strings.HasSuffix(name, dropInSuffix):
 		confs, err := os.ReadDir(path)
 		if err != nil {
 			return fmt.Errorf("reading drop-in directory %s: %w", path, err)
@@ -133,7 +146,7 @@ func (idx index) add(dir, name string) error {
 			idx.dropins[name] = set
 		}
 		for _, c := range confs {
-			if strings.HasSuffix(c.Name(), ".conf") {
+			if strings.HasSuffix(c.Name(), ConfSuffix) {
 				if _, seen := set[c.Name()]; !seen {
 					set[c.Name()] = filepath.Join(path, c.Name())
 				}
@@ -183,7 +196,7 @@ func Load(host Host, local *time.Location) (*Set, error) {
 		seeds = append(seeds, owner)
 		seeds = append(seeds, members...)
 	}
-	seeds = append(seeds, DefaultTarget)
+	seeds = append(seeds, defaultTarget)
 	slices.Sort(seeds)
 	for _, s := range seeds {
 		if err := enqueue(s); err != nil {
@@ -296,7 +309,7 @@ func (b *builder) read(path string, digest hash.Hash) error {
 	}
 	for _, o := range opts {
 		value := strings.TrimSpace(strings.ReplaceAll(o.Value, "\\\n", " "))
-		if err := b.apply(o.Section, o.Name, value); err != nil {
+		if err := b.apply(Section(o.Section), o.Name, value); err != nil {
 			return fmt.Errorf("%s: [%s] %s: %w", path, o.Section, o.Name, err)
 		}
 	}
@@ -304,11 +317,11 @@ func (b *builder) read(path string, digest hash.Hash) error {
 }
 
 func dropInPaths(idx index, n Name) []string {
-	dirs := []string{n.Kind().String() + ".d"}
+	dirs := []string{n.Kind().String() + dropInSuffix}
 	if n.IsInstance() {
-		dirs = append(dirs, n.Template().String()+".d")
+		dirs = append(dirs, n.Template().String()+dropInSuffix)
 	}
-	dirs = append(dirs, n.String()+".d")
+	dirs = append(dirs, n.String()+dropInSuffix)
 	merged := map[string]string{}
 	for _, d := range dirs {
 		maps.Copy(merged, idx.dropins[d])

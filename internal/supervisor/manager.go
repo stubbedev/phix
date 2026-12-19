@@ -3,9 +3,11 @@ package supervisor
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -192,7 +194,7 @@ func (m *Manager) idle() bool {
 
 func (m *Manager) logf(name string, format string, args ...any) {
 	if err := m.journal.Append(name, fmt.Sprintf(format, args...)); err != nil {
-		fmt.Fprintf(os.Stderr, "phix supervisor: %v\n", err)
+		reportErr(err)
 	}
 }
 
@@ -202,7 +204,7 @@ func (m *Manager) ulog(st *state, format string, args ...any) {
 	m.logf(st.name().String(), format, args...)
 }
 
-func (m *Manager) reportErr(err error) {
+func reportErr(err error) {
 	fmt.Fprintf(os.Stderr, "phix supervisor: %v\n", err)
 }
 
@@ -262,12 +264,12 @@ func (m *Manager) adopt(set *unit.Set) {
 
 func (m *Manager) loadEnvironment() (unit.Env, error) {
 	env := unit.EnvFrom(m.inherited)
-	env["HOME"] = m.layout.Host.Home
-	env["USER"] = m.layout.Host.User
-	env["LOGNAME"] = m.layout.Host.User
-	env["XDG_RUNTIME_DIR"] = m.layout.Host.RuntimeDir
-	env["MANAGERPID"] = strconv.Itoa(os.Getpid())
-	if err := applyManagerConfig(m.layout.Host.ManagerConfig(), env, m.slog); err != nil {
+	env[envHome] = m.layout.Host.Home
+	env[envUser] = m.layout.Host.User
+	env[envLogname] = m.layout.Host.User
+	env[envRuntimeDir] = m.layout.Host.RuntimeDir
+	env[envManagerPID] = strconv.Itoa(os.Getpid())
+	if err := m.applyManagerConfig(env); err != nil {
 		return nil, err
 	}
 	dir := m.layout.Host.EnvironmentDir()
@@ -276,10 +278,10 @@ func (m *Manager) loadEnvironment() (unit.Env, error) {
 		return nil, fmt.Errorf("reading %s: %w", dir, err)
 	}
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".conf") {
+		if !strings.HasSuffix(e.Name(), unit.ConfSuffix) {
 			continue
 		}
-		path := dir + "/" + e.Name()
+		path := filepath.Join(dir, e.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("reading %s: %w", path, err)
@@ -289,6 +291,25 @@ func (m *Manager) loadEnvironment() (unit.Env, error) {
 		}
 	}
 	return env, nil
+}
+
+func (m *Manager) applyManagerConfig(env unit.Env) error {
+	path := m.layout.Host.ManagerConfig()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+	ignored, err := unit.ApplyManagerConfig(data, env)
+	if err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	for _, key := range ignored {
+		m.slog("%s: ignoring %s, it has no effect here", path, key)
+	}
+	return nil
 }
 
 func (m *Manager) addJob(n unit.Name, kind Job, restart bool, waiter func(error)) {

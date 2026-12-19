@@ -9,9 +9,25 @@ import (
 	"github.com/stubbedev/phix/internal/unit"
 )
 
+const (
+	CommandService   = "service"
+	CommandSupervise = "supervise"
+	CommandExec      = "exec"
+	FlagReadyFD      = "ready-fd"
+	FlagExecPath     = "exec-path"
+	FlagListenPID    = "listen-pid"
+	FlagNice         = "nice"
+	FlagIOClass      = "io-class"
+	FlagIOPriority   = "io-priority"
+	FlagUMask        = "umask"
+	argsEnd          = "--"
+)
+
+func longFlag(name string) string { return "--" + name }
+
 type ExecSpec struct {
 	Nice       *int
-	IOClass    *int
+	IOClass    *unit.IOClass
 	IOPriority *int
 	UMask      *unit.UMask
 	ListenPID  bool
@@ -19,8 +35,8 @@ type ExecSpec struct {
 
 func Exec(spec ExecSpec, path string, argv []string) error {
 	if spec.ListenPID {
-		if err := os.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid())); err != nil {
-			return fmt.Errorf("setting LISTEN_PID: %w", err)
+		if err := os.Setenv(envListenPID, strconv.Itoa(os.Getpid())); err != nil {
+			return fmt.Errorf("setting %s: %w", envListenPID, err)
 		}
 	}
 	if spec.UMask != nil {
@@ -32,7 +48,7 @@ func Exec(spec ExecSpec, path string, argv []string) error {
 		}
 	}
 	if spec.IOClass != nil || spec.IOPriority != nil {
-		class, prio := ioBestEffort, ioDefaultPriority
+		class, prio := unit.IOClassBestEffort, unit.DefaultIOPriority
 		if spec.IOClass != nil {
 			class = *spec.IOClass
 		}

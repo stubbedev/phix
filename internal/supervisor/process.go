@@ -147,7 +147,7 @@ func executable(path string) error {
 
 type attributes struct {
 	nice      *int
-	ioClass   *int
+	ioClass   *unit.IOClass
 	ioPrio    *int
 	umask     *unit.UMask
 	listenPID bool
@@ -160,19 +160,19 @@ func (a attributes) any() bool {
 func (a attributes) helperArgs() []string {
 	var args []string
 	if a.listenPID {
-		args = append(args, "--listen-pid")
+		args = append(args, longFlag(FlagListenPID))
 	}
 	if a.nice != nil {
-		args = append(args, "--nice", strconv.Itoa(*a.nice))
+		args = append(args, longFlag(FlagNice), strconv.Itoa(*a.nice))
 	}
 	if a.ioClass != nil {
-		args = append(args, "--io-class", strconv.Itoa(*a.ioClass))
+		args = append(args, longFlag(FlagIOClass), strconv.Itoa(int(*a.ioClass)))
 	}
 	if a.ioPrio != nil {
-		args = append(args, "--io-priority", strconv.Itoa(*a.ioPrio))
+		args = append(args, longFlag(FlagIOPriority), strconv.Itoa(*a.ioPrio))
 	}
 	if a.umask != nil {
-		args = append(args, "--umask", a.umask.String())
+		args = append(args, longFlag(FlagUMask), a.umask.String())
 	}
 	return args
 }

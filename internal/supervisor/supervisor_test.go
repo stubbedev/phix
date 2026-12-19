@@ -21,7 +21,7 @@ import (
 const helperEnv = "PHIX_SUPERVISOR_TEST_HELPER"
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 3 && os.Args[1] == "service" && os.Args[2] == "exec" {
+	if len(os.Args) > 3 && os.Args[1] == CommandService && os.Args[2] == CommandExec {
 		execHelper(os.Args[3:])
 		return
 	}
@@ -40,7 +40,7 @@ func TestMain(m *testing.M) {
 }
 
 func notifyHelper() {
-	conn, err := net.Dial(unit.NetworkUnixDatagram.String(), os.Getenv("NOTIFY_SOCKET"))
+	conn, err := net.Dial(unit.NetworkUnixDatagram.String(), os.Getenv(envNotifySocket))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(3)
@@ -69,8 +69,8 @@ func attributesHelper() {
 }
 
 func socketHelper() {
-	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" {
-		fmt.Fprintf(os.Stderr, "LISTEN_PID=%s LISTEN_FDS=%s pid=%d\n", os.Getenv("LISTEN_PID"), os.Getenv("LISTEN_FDS"), os.Getpid())
+	if os.Getenv(envListenPID) != strconv.Itoa(os.Getpid()) || os.Getenv(envListenFDs) != "1" {
+		fmt.Fprintf(os.Stderr, "%s=%s %s=%s pid=%d\n", envListenPID, os.Getenv(envListenPID), envListenFDs, os.Getenv(envListenFDs), os.Getpid())
 		os.Exit(6)
 	}
 	l, err := net.FileListener(os.NewFile(3, "listen"))
@@ -83,20 +83,20 @@ func socketHelper() {
 		if err != nil {
 			os.Exit(8)
 		}
-		fmt.Fprintf(conn, "hello %s\n", os.Getenv("LISTEN_FDNAMES"))
+		fmt.Fprintf(conn, "hello %s\n", os.Getenv(envListenFDNames))
 		conn.Close()
 	}
 }
 
 func execHelper(args []string) {
 	var spec ExecSpec
-	for len(args) > 0 && args[0] != "--" {
-		if args[0] == "--listen-pid" {
+	for len(args) > 0 && args[0] != argsEnd {
+		if args[0] == longFlag(FlagListenPID) {
 			spec.ListenPID = true
 			args = args[1:]
 			continue
 		}
-		if args[0] == "--umask" {
+		if args[0] == longFlag(FlagUMask) {
 			mask, err := unit.ParseUMask(args[1])
 			if err != nil {
 				os.Exit(4)
@@ -110,11 +110,12 @@ func execHelper(args []string) {
 			os.Exit(4)
 		}
 		switch args[0] {
-		case "--nice":
+		case longFlag(FlagNice):
 			spec.Nice = &v
-		case "--io-class":
-			spec.IOClass = &v
-		case "--io-priority":
+		case longFlag(FlagIOClass):
+			class := unit.IOClass(v)
+			spec.IOClass = &class
+		case longFlag(FlagIOPriority):
 			spec.IOPriority = &v
 		}
 		args = args[2:]
@@ -160,7 +161,7 @@ func newHarness(t testing.TB) *harness {
 			t.Fatal(err)
 		}
 	}
-	layout := Layout{Host: host, State: filepath.Join(host.StateHome, "phix", "services"), Runtime: filepath.Join(host.RuntimeDir, "phix")}
+	layout := LayoutFor(host)
 	return &harness{t: t, layout: layout, client: NewClient(layout), store: filepath.Join(root, "store")}
 }
 
@@ -718,17 +719,17 @@ func TestShouldRestart(t *testing.T) {
 
 func TestDetectLayoutRejectsLongSocketPaths(t *testing.T) {
 	long := filepath.Join("/tmp", strings.Repeat("x", maxSocketPath))
-	env := map[string]string{"HOME": t.TempDir(), "XDG_RUNTIME_DIR": long}
+	env := map[string]string{envHome: t.TempDir(), envRuntimeDir: long}
 	_, err := DetectLayout(func(k string) string { return env[k] })
-	if err == nil || !strings.Contains(err.Error(), "set XDG_RUNTIME_DIR") {
+	if err == nil || !strings.Contains(err.Error(), "set "+envRuntimeDir) {
 		t.Fatalf("DetectLayout with a %d-byte runtime dir = %v, want a socket path length error", len(long), err)
 	}
-	env["XDG_RUNTIME_DIR"] = "/run/user/10123"
+	env[envRuntimeDir] = "/run/user/10123"
 	l, err := DetectLayout(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Socket() != "/run/user/10123/phix/supervisor.sock" {
+	if l.Socket() != filepath.Join("/run/user/10123", phixDirName, socketName) {
 		t.Errorf("socket = %s", l.Socket())
 	}
 }

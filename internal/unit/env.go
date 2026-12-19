@@ -7,7 +7,31 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	sdunit "github.com/coreos/go-systemd/v22/unit"
 )
+
+var managerEnvironmentKeys = []string{"DefaultEnvironment", "ManagerEnvironment"}
+
+func ApplyManagerConfig(data []byte, env Env) ([]string, error) {
+	opts, err := sdunit.DeserializeOptions(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	var ignored []string
+	for _, o := range opts {
+		if Section(o.Section) != SectionManager || !slices.Contains(managerEnvironmentKeys, o.Name) {
+			ignored = append(ignored, "["+o.Section+"] "+o.Name+"=")
+			continue
+		}
+		vars, err := ParseAssignmentList(o.Value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", o.Name, err)
+		}
+		env.Apply(vars)
+	}
+	return ignored, nil
+}
 
 type Var struct {
 	Name  string

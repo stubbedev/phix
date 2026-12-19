@@ -1,7 +1,6 @@
 package supervisor
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -16,10 +15,17 @@ import (
 )
 
 const (
-	socketName    = "supervisor.sock"
-	lockName      = "supervisor.lock"
-	stderrName    = "supervisor.stderr"
-	SupervisorLog = "phix-supervisor"
+	socketName      = "supervisor.sock"
+	lockName        = "supervisor.lock"
+	stderrName      = "supervisor.stderr"
+	notifyDirName   = "notify"
+	logDirName      = "logs"
+	stampDirName    = "timers"
+	phixDirName     = "phix"
+	servicesDir     = "services"
+	runtimeFallback = "phix-runtime-"
+	privateDirMode  = 0o700
+	SupervisorLog   = "phix-supervisor"
 )
 
 type Layout struct {
@@ -28,11 +34,19 @@ type Layout struct {
 	Runtime string
 }
 
+func LayoutFor(host unit.Host) Layout {
+	return Layout{
+		Host:    host,
+		State:   filepath.Join(host.StateHome, phixDirName, servicesDir),
+		Runtime: filepath.Join(host.RuntimeDir, phixDirName),
+	}
+}
+
 func (l Layout) Socket() string    { return filepath.Join(l.Runtime, socketName) }
 func (l Layout) Lock() string      { return filepath.Join(l.Runtime, lockName) }
-func (l Layout) NotifyDir() string { return filepath.Join(l.Runtime, "notify") }
-func (l Layout) LogDir() string    { return filepath.Join(l.State, "logs") }
-func (l Layout) StampDir() string  { return filepath.Join(l.State, "timers") }
+func (l Layout) NotifyDir() string { return filepath.Join(l.Runtime, notifyDirName) }
+func (l Layout) LogDir() string    { return filepath.Join(l.State, logDirName) }
+func (l Layout) StampDir() string  { return filepath.Join(l.State, stampDirName) }
 func (l Layout) Stderr() string    { return filepath.Join(l.State, stderrName) }
 
 func DetectLayout(getenv func(string) string) (Layout, error) {
@@ -40,7 +54,7 @@ func DetectLayout(getenv func(string) string) (Layout, error) {
 	if err != nil {
 		return Layout{}, fmt.Errorf("looking up the current user: %w", err)
 	}
-	home := getenv("HOME")
+	home := getenv(envHome)
 	if home == "" {
 		home = u.HomeDir
 	}
@@ -74,25 +88,21 @@ func DetectLayout(getenv func(string) string) (Layout, error) {
 		dst            *string
 		name, fallback string
 	}{
-		{&host.ConfigHome, "XDG_CONFIG_HOME", ".config"},
-		{&host.DataHome, "XDG_DATA_HOME", ".local/share"},
-		{&host.StateHome, "XDG_STATE_HOME", ".local/state"},
-		{&host.CacheHome, "XDG_CACHE_HOME", ".cache"},
+		{&host.ConfigHome, envConfigHome, ".config"},
+		{&host.DataHome, envDataHome, ".local/share"},
+		{&host.StateHome, envStateHome, ".local/state"},
+		{&host.CacheHome, envCacheHome, ".cache"},
 	} {
 		if *d.dst, err = xdg(d.name, d.fallback); err != nil {
 			return Layout{}, err
 		}
 	}
 	host.TempDir = os.TempDir()
-	host.RuntimeDir = getenv("XDG_RUNTIME_DIR")
+	host.RuntimeDir = getenv(envRuntimeDir)
 	if host.RuntimeDir == "" {
-		host.RuntimeDir = filepath.Join(host.TempDir, "phix-runtime-"+u.Uid)
+		host.RuntimeDir = filepath.Join(host.TempDir, runtimeFallback+u.Uid)
 	}
-	l := Layout{
-		Host:    host,
-		State:   filepath.Join(host.StateHome, "phix", "services"),
-		Runtime: filepath.Join(host.RuntimeDir, "phix"),
-	}
+	l := LayoutFor(host)
 	if err := l.checkSocketPaths(); err != nil {
 		return Layout{}, err
 	}
@@ -107,7 +117,7 @@ func (l Layout) checkSocketPaths() error {
 		longest = n
 	}
 	if len(longest) > maxSocketPath {
-		return fmt.Errorf("the supervisor's socket path %s is %d bytes, over the %d a unix socket allows; set XDG_RUNTIME_DIR (or TMPDIR) to a shorter directory", longest, len(longest), maxSocketPath)
+		return fmt.Errorf("the supervisor's socket path %s is %d bytes, over the %d a unix socket allows; set %s (or TMPDIR) to a shorter directory", longest, len(longest), maxSocketPath, envRuntimeDir)
 	}
 	return nil
 }
@@ -122,7 +132,7 @@ func (l Layout) prepare() error {
 		}
 	}
 	for _, d := range []string{l.LogDir(), l.StampDir()} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
+		if err := os.MkdirAll(d, privateDirMode); err != nil {
 			return fmt.Errorf("creating %s: %w", d, err)
 		}
 	}
@@ -130,7 +140,7 @@ func (l Layout) prepare() error {
 }
 
 func privateDir(dir string, uid int) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, privateDirMode); err != nil {
 		return fmt.Errorf("creating %s: %w", dir, err)
 	}
 	info, err := os.Lstat(dir)
@@ -144,8 +154,8 @@ func privateDir(dir string, uid int) error {
 	if !info.IsDir() || int(st.Uid) != uid {
 		return fmt.Errorf("%s must be a directory owned by uid %d", dir, uid)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return errors.New(dir + " is accessible by other users; it must be mode 0700")
+	if info.Mode().Perm()&^privateDirMode != 0 {
+		return fmt.Errorf("%s is accessible by other users; it must be mode %04o", dir, privateDirMode)
 	}
 	return nil
 }
