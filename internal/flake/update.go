@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
@@ -25,6 +26,7 @@ type Repo struct {
 	Dir     string
 	Ref     string
 	Console ui.Console
+	Runner  proc.Runner
 }
 
 func (r Repo) git(args ...string) proc.Cmd {
@@ -42,7 +44,7 @@ func (r Repo) runGit(ctx context.Context, timeout time.Duration, args ...string)
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	return r.Console.RunIndented(ctx, r.git(args...), ui.Notable)
+	return indent.Run(ctx, r.Runner, r.Console.Log(), r.git(args...), ui.Notable)
 }
 
 func Update(ctx context.Context, r Repo) error {
@@ -75,7 +77,7 @@ func (r Repo) updateLock(ctx context.Context) error {
 		return err
 	}
 	argv := nixcmd.Argv("flake", "update", "--flake", r.Ref)
-	if err := r.Console.RunIndented(ctx, proc.Cmd{Argv: argv, Stdin: r.Console.Stdin}, updateFormat); err != nil {
+	if err := indent.Run(ctx, r.Runner, r.Console.Log(), proc.Cmd{Argv: argv, Stdin: r.Console.Stdin}, updateFormat); err != nil {
 		return fmt.Errorf("updating the inputs of %s: %w", r.Dir, err)
 	}
 	after, err := readPins(path)
@@ -97,7 +99,7 @@ func (r Repo) updateLock(ctx context.Context) error {
 func (r Repo) hasUpstream(ctx context.Context) (bool, error) {
 	cmd := r.git("rev-parse", "--verify", "--quiet", "@{u}")
 	cmd.Stdout = io.Discard
-	err := proc.Run(ctx, cmd)
+	err := r.Runner.Run(ctx, cmd)
 	if err == nil {
 		return true, nil
 	}
@@ -126,7 +128,7 @@ func (r Repo) pull(ctx context.Context) error {
 }
 
 func (r Repo) rebaseInProgress(ctx context.Context) (bool, error) {
-	out, err := proc.Output(ctx, r.git("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"))
+	out, err := proc.Output(ctx, r.Runner, r.git("rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply"))
 	if err != nil {
 		return false, fmt.Errorf("locating rebase state in %s: %w", r.Dir, err)
 	}
@@ -162,7 +164,7 @@ func (r Repo) commitLock(ctx context.Context, upstream bool) error {
 	firstPush.Stderr = io.Discard
 	pushCtx, cancel := context.WithTimeout(ctx, networkTimeout)
 	defer cancel()
-	if proc.Run(pushCtx, firstPush) == nil {
+	if r.Runner.Run(pushCtx, firstPush) == nil {
 		return nil
 	}
 	if err := r.pull(ctx); err != nil {

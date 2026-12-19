@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,6 +17,7 @@ import (
 	"github.com/stubbedev/phix/internal/closure"
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/elevate"
+	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/nixlog"
 	"github.com/stubbedev/phix/internal/proc"
@@ -31,10 +31,23 @@ const (
 )
 
 type Runtime struct {
-	Config  config.Config
-	Console ui.Console
-	Screen  ui.Size
-	Resize  <-chan ui.Size
+	Config   config.Config
+	Console  ui.Console
+	Runner   proc.Runner
+	Paths    Paths
+	CacheDir string
+	Screen   ui.Size
+	Resize   <-chan ui.Size
+}
+
+type Paths struct {
+	Profile string
+	Running string
+	Systemd string
+}
+
+func DefaultPaths(p config.Platform) Paths {
+	return Paths{Profile: Profile(p), Running: RunningLink(p), Systemd: systemdRuntimeDir}
 }
 
 type DiffMode int
@@ -118,7 +131,7 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		return path, nil
 	}
 	if v.ComparesClosures() {
-		if err := diffClosures(ctx, rt.Console, currentSystem, path, opts.Diff); err != nil {
+		if err := diffClosures(ctx, rt, rt.Paths.Running, path, opts.Diff); err != nil {
 			return "", err
 		}
 	}
@@ -128,7 +141,7 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		}
 	}
 	if v.setsProfile() {
-		if err := setProfile(ctx, rt.Console, path); err != nil {
+		if err := setProfile(ctx, rt, path); err != nil {
 			return "", err
 		}
 	}
@@ -137,10 +150,10 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		return path, nil
 	}
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", v.activationStep())
-	if err := switchToConfiguration(ctx, rt.Console, path, v.String(), opts.InstallBootloader, opts.Verbose); err != nil {
+	if err := switchToConfiguration(ctx, rt, path, v.String(), opts.InstallBootloader, opts.Verbose); err != nil {
 		return "", err
 	}
-	return path, printActivated(rt.Console, v, SystemProfile)
+	return path, printActivated(rt.Console, v, rt.Paths.Profile)
 }
 
 func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
@@ -159,7 +172,7 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 		return "", err
 	}
 	if v == Switch {
-		if err := diffClosures(ctx, rt.Console, DroidProfile, path, opts.Diff); err != nil {
+		if err := diffClosures(ctx, rt, rt.Paths.Profile, path, opts.Diff); err != nil {
 			return "", err
 		}
 		if err := confirm(opts, "Activate this configuration?"); err != nil {
@@ -167,10 +180,10 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 		}
 		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "Activating configuration")
 		activate := proc.Cmd{Argv: []string{filepath.Join(path, "activate")}, Stdin: rt.Console.Stdin}
-		if err := rt.Console.RunIndented(ctx, activate, ui.Verbosity(activationFormat(), opts.Verbose)); err != nil {
+		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, ui.Verbosity(activationFormat(), opts.Verbose)); err != nil {
 			return "", err
 		}
-		return path, printActivated(rt.Console, Switch, DroidProfile)
+		return path, printActivated(rt.Console, Switch, rt.Paths.Profile)
 	}
 	printResult(rt.Console, "The new configuration is", path)
 	return path, nil
@@ -237,7 +250,8 @@ func (b buildSpec) buildLogs() bool {
 }
 
 func nixBuild(ctx context.Context, rt Runtime, spec buildSpec) (string, error) {
-	cache, known := loadEstimates(rt.Console.Log())
+	cache := filepath.Join(rt.CacheDir, buildTimesFile)
+	known := loadEstimates(rt.Console.Log(), cache)
 	logs, logWriter := io.Pipe()
 	renderer := nixlog.NewRenderer(rt.Console.Stderr, nixlog.Config{
 		Style:     rt.Console.ErrStyle,
@@ -252,12 +266,12 @@ func nixBuild(ctx context.Context, rt Runtime, spec buildSpec) (string, error) {
 	go func() {
 		rendered <- renderer.Consume(logs)
 	}()
-	out, err := proc.Output(ctx, proc.Cmd{Argv: spec.argv(), Stdin: rt.Console.Stdin, Stderr: logWriter})
+	out, err := proc.Output(ctx, rt.Runner, proc.Cmd{Argv: spec.argv(), Stdin: rt.Console.Stdin, Stderr: logWriter})
 	logWriter.Close()
 	renderErr := <-rendered
 	saveEstimates(rt.Console.Log(), cache, known, renderer.Measured())
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		return "", fmt.Errorf("nix build failed: %w", exitErr)
+	if _, ok := proc.ExitCode(err); ok {
+		return "", fmt.Errorf("nix build failed: %w", err)
 	}
 	if err != nil {
 		return "", err
@@ -271,22 +285,17 @@ func nixBuild(ctx context.Context, rt Runtime, spec buildSpec) (string, error) {
 	return parseOutPath(out)
 }
 
-func loadEstimates(log ui.Printer) (string, map[string]time.Duration) {
-	path, err := buildTimesPath()
-	if err != nil {
-		log.Warn("build time estimates disabled: %v", err)
-		return "", nil
-	}
+func loadEstimates(log ui.Printer, path string) map[string]time.Duration {
 	known, err := loadBuildTimes(path)
 	if err != nil {
 		log.Warn("ignoring the build time cache, it will be rewritten: %v", err)
-		return path, map[string]time.Duration{}
+		return map[string]time.Duration{}
 	}
-	return path, known
+	return known
 }
 
 func saveEstimates(log ui.Printer, path string, known, measured map[string]time.Duration) {
-	if path == "" || len(measured) == 0 {
+	if len(measured) == 0 {
 		return
 	}
 	if err := saveBuildTimes(path, mergeBuildTimes(known, measured)); err != nil {
@@ -302,7 +311,8 @@ func parseOutPath(out []byte) (string, error) {
 	return path, nil
 }
 
-func diffClosures(ctx context.Context, c ui.Console, current, next string, opts DiffOptions) error {
+func diffClosures(ctx context.Context, rt Runtime, current, next string, opts DiffOptions) error {
+	c := rt.Console
 	if opts.Mode == DiffNever {
 		return nil
 	}
@@ -312,7 +322,7 @@ func diffClosures(ctx context.Context, c ui.Console, current, next string, opts 
 		return fmt.Errorf("checking the current generation %s: %w", current, err)
 	}
 	c.Log().StepWith(c.ErrStyle.Icons().Diff, "Comparing changes")
-	err := closure.Compare(ctx, c.Stderr, c.ErrStyle, current, next, closure.RenderOptions{Full: opts.Full, FullFlag: diffFullFlag})
+	err := closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, current, next, closure.RenderOptions{Full: opts.Full, FullFlag: diffFullFlag})
 	if err != nil && opts.Mode == DiffAuto {
 		c.Log().Warn("skipping the closure diff (--diff always makes this fatal): %v", err)
 		return nil
@@ -320,12 +330,12 @@ func diffClosures(ctx context.Context, c ui.Console, current, next string, opts 
 	return err
 }
 
-func setProfile(ctx context.Context, c ui.Console, toplevel string) error {
+func setProfile(ctx context.Context, rt Runtime, toplevel string) error {
 	if _, err := os.Stat(filepath.Join(toplevel, "nixos-version")); err != nil {
 		return fmt.Errorf("refusing to activate %s, it does not look like a NixOS system: %w", toplevel, err)
 	}
-	argv := elevate.Command("nix-env", "-p", SystemProfile, "--set", toplevel)
-	return c.RunIndented(ctx, proc.Cmd{Argv: argv, Stdin: c.Stdin}, ui.Notable)
+	argv := elevate.Command("nix-env", "-p", rt.Paths.Profile, "--set", toplevel)
+	return indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable)
 }
 
 func findVM(path string) (string, error) {
@@ -344,24 +354,26 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 		return fmt.Errorf("rollback: generation %d is not a generation number", generation)
 	}
 	if rt.Config.Platform == config.Android {
-		return rollbackAndroid(ctx, rt.Console, DroidProfile, generation)
+		return rollbackAndroid(ctx, rt, generation)
 	}
-	argv := elevate.Command("nix-env", "--rollback", "-p", SystemProfile)
+	profile := rt.Paths.Profile
+	argv := elevate.Command("nix-env", "--rollback", "-p", profile)
 	if generation > 0 {
-		argv = elevate.Command("nix-env", "--switch-generation", strconv.Itoa(generation), "-p", SystemProfile)
+		argv = elevate.Command("nix-env", "--switch-generation", strconv.Itoa(generation), "-p", profile)
 	}
 	rt.Console.Log().Step("Rolling back the system profile")
-	if err := rt.Console.RunIndented(ctx, proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable); err != nil {
+	if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable); err != nil {
 		return err
 	}
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", Switch.activationStep())
-	if err := switchToConfiguration(ctx, rt.Console, SystemProfile, Switch.String(), false, false); err != nil {
+	if err := switchToConfiguration(ctx, rt, profile, Switch.String(), false, false); err != nil {
 		return err
 	}
-	return printActivated(rt.Console, Switch, SystemProfile)
+	return printActivated(rt.Console, Switch, profile)
 }
 
-func rollbackAndroid(ctx context.Context, c ui.Console, profile string, generation int) error {
+func rollbackAndroid(ctx context.Context, rt Runtime, generation int) error {
+	c, profile := rt.Console, rt.Paths.Profile
 	target := generationPath(profile, generation)
 	if generation == 0 {
 		previous, err := previousGeneration(profile)
@@ -376,16 +388,16 @@ func rollbackAndroid(ctx context.Context, c ui.Console, profile string, generati
 		return fmt.Errorf("rolling back to %s: no executable activate script, the generation is broken or garbage collected", target)
 	}
 	c.Log().StepWith(c.ErrStyle.Icons().Activate, "Activating %s", target)
-	return c.RunIndented(ctx, proc.Cmd{Argv: []string{activate}, Stdin: c.Stdin}, activationFormat())
+	return indent.Run(ctx, rt.Runner, c.Log(), proc.Cmd{Argv: []string{activate}, Stdin: c.Stdin}, activationFormat())
 }
 
-func HostAttrs(ctx context.Context, cfg config.Config) ([]string, error) {
+func HostAttrs(ctx context.Context, r proc.Runner, cfg config.Config) ([]string, error) {
 	set := "nixosConfigurations"
 	if cfg.Platform == config.Android {
 		set = "nixOnDroidConfigurations"
 	}
 	argv := nixcmd.Argv("eval", "--json", cfg.FlakeRef()+"#"+set, "--apply", "builtins.attrNames")
-	out, err := proc.OutputQuiet(ctx, proc.Cmd{Argv: argv, Stdin: strings.NewReader("")})
+	out, err := proc.Output(ctx, proc.Quiet(r), proc.Cmd{Argv: argv, Stdin: strings.NewReader("")})
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", set, err)
 	}
@@ -402,7 +414,7 @@ func Repl(ctx context.Context, rt Runtime, extra []string) error {
 		attr = "nixOnDroidConfigurations." + rt.Config.Attr
 	}
 	argv := nixcmd.Argv("repl", rt.Config.FlakeRef()+"#"+attr)
-	return proc.Run(ctx, rt.Console.Cmd(append(argv, extra...)...))
+	return rt.Runner.Run(ctx, rt.Console.Cmd(append(argv, extra...)...))
 }
 
 func GC(ctx context.Context, rt Runtime, args []string) error {
@@ -414,5 +426,5 @@ func GC(ctx context.Context, rt Runtime, args []string) error {
 		argv = elevate.Command(argv...)
 	}
 	rt.Console.Log().Step("Collecting garbage")
-	return rt.Console.RunIndented(ctx, proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, gcFormat)
+	return indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, gcFormat)
 }

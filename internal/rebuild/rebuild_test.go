@@ -12,6 +12,7 @@ import (
 
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/nixcmd"
+	"github.com/stubbedev/phix/internal/proc/proctest"
 	"github.com/stubbedev/phix/internal/ui"
 )
 
@@ -336,8 +337,8 @@ func TestDiffModes(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "never-built")
 	run := func(mode DiffMode) (string, error) {
 		var out bytes.Buffer
-		c := ui.Console{Stdout: &out, Stderr: &out}
-		err := diffClosures(t.Context(), c, current, missing, DiffOptions{Mode: mode})
+		rt := Runtime{Console: ui.Console{Stdout: &out, Stderr: &out}, Runner: new(proctest.Runner)}
+		err := diffClosures(t.Context(), rt, current, missing, DiffOptions{Mode: mode})
 		return out.String(), err
 	}
 	if out, err := run(DiffNever); err != nil || out != "" {
@@ -349,7 +350,7 @@ func TestDiffModes(t *testing.T) {
 	if _, err := run(DiffAlways); err == nil || !strings.Contains(err.Error(), "never-built") {
 		t.Fatalf("always: %v", err)
 	}
-	if err := diffClosures(t.Context(), ui.Console{}, filepath.Join(current, "absent"), missing, DiffOptions{Mode: DiffAlways}); err != nil {
+	if err := diffClosures(t.Context(), Runtime{}, filepath.Join(current, "absent"), missing, DiffOptions{Mode: DiffAlways}); err != nil {
 		t.Fatalf("no current generation: %v", err)
 	}
 }

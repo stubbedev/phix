@@ -57,6 +57,14 @@ func Quote(argv []string) string {
 	return strings.Join(quoted, " ")
 }
 
+type Runner interface {
+	Run(ctx context.Context, c Cmd) error
+}
+
+type RunnerFunc func(ctx context.Context, c Cmd) error
+
+func (f RunnerFunc) Run(ctx context.Context, c Cmd) error { return f(ctx, c) }
+
 func Run(ctx context.Context, c Cmd) error {
 	if len(c.Argv) == 0 {
 		return errors.New("running a command: empty argv")
@@ -84,37 +92,45 @@ func Run(ctx context.Context, c Cmd) error {
 	return nil
 }
 
-func Output(ctx context.Context, c Cmd) ([]byte, error) {
+func Output(ctx context.Context, r Runner, c Cmd) ([]byte, error) {
 	var out bytes.Buffer
 	c.Stdout = &out
-	err := Run(ctx, c)
+	err := r.Run(ctx, c)
 	return out.Bytes(), err
+}
+
+func Quiet(r Runner) Runner {
+	return RunnerFunc(func(ctx context.Context, c Cmd) error {
+		var stderr bytes.Buffer
+		c.Stderr = &stderr
+		err := r.Run(ctx, c)
+		if err == nil {
+			return nil
+		}
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	})
 }
 
 func RunQuiet(ctx context.Context, c Cmd) error {
-	var stderr bytes.Buffer
-	c.Stderr = &stderr
-	err := Run(ctx, c)
-	if err == nil {
-		return nil
-	}
-	if msg := strings.TrimSpace(stderr.String()); msg != "" {
-		return fmt.Errorf("%w: %s", err, msg)
-	}
-	return err
+	return Quiet(RunnerFunc(Run)).Run(ctx, c)
 }
 
 func OutputQuiet(ctx context.Context, c Cmd) ([]byte, error) {
-	var out bytes.Buffer
-	c.Stdout = &out
-	err := RunQuiet(ctx, c)
-	return out.Bytes(), err
+	return Output(ctx, Quiet(RunnerFunc(Run)), c)
+}
+
+type exitCoder interface {
+	error
+	ExitCode() int
 }
 
 func ExitCode(err error) (int, bool) {
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
+	coder, ok := errors.AsType[exitCoder](err)
+	if !ok {
 		return 0, false
 	}
-	return exitErr.ExitCode(), true
+	return coder.ExitCode(), true
 }

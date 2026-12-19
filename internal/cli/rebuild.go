@@ -16,6 +16,7 @@ import (
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/elevate"
 	"github.com/stubbedev/phix/internal/flake"
+	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/rebuild"
 	"github.com/stubbedev/phix/internal/sops"
@@ -143,7 +144,7 @@ func withRoot(ctx context.Context, rt rebuild.Runtime, needed bool, fn func() er
 	if !needed {
 		return fn()
 	}
-	session, err := elevate.Start(ctx, rt.Console)
+	session, err := elevate.Start(ctx, rt.Runner, rt.Console)
 	if err != nil {
 		return err
 	}
@@ -192,7 +193,7 @@ func (a *App) runHook(ctx context.Context, rt rebuild.Runtime, hook config.Hook,
 		env = append(env, v.Name+"="+string(value))
 	}
 	argv := append(append([]string{hook.Exec}, hook.Args...), generation)
-	return rt.Console.RunIndented(ctx, proc.Cmd{Argv: argv, Env: env, Stdin: rt.Console.Stdin}, ui.Verbosity(ui.Notable, verbose))
+	return indent.Run(ctx, rt.Runner, log, proc.Cmd{Argv: argv, Env: env, Stdin: rt.Console.Stdin}, ui.Verbosity(ui.Notable, verbose))
 }
 
 func (a *App) replCmd() *cobra.Command {
@@ -254,8 +255,9 @@ func (a *App) generationsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			profile := a.profile(cfg.Platform)
-			gens, err := rebuild.ListGenerations(profile, rebuild.RunningLink(cfg.Platform))
+			paths := a.paths(cfg.Platform)
+			profile := paths.Profile
+			gens, err := rebuild.ListGenerations(profile, paths.Running)
 			if err != nil {
 				return err
 			}
@@ -264,7 +266,7 @@ func (a *App) generationsCmd() *cobra.Command {
 					return err
 				}
 			}
-			if err := rebuild.AddClosureSizes(cmd.Context(), gens); err != nil {
+			if err := rebuild.AddClosureSizes(cmd.Context(), a.runner, gens); err != nil {
 				return err
 			}
 			if asJSON {
@@ -298,13 +300,13 @@ taken as a store path or a link to one, such as ./result.`,
 			if err != nil {
 				return err
 			}
-			oldPath, newPath, err := diffPair(a.profile(cfg.Platform), args)
+			oldPath, newPath, err := diffPair(a.paths(cfg.Platform).Profile, args)
 			if err != nil {
 				return err
 			}
 			opts := closure.RenderOptions{Full: full, FullFlag: "--full"}
 			closure.WriteHeader(a.console.Stdout, a.console.OutStyle, oldPath, newPath)
-			return closure.Compare(cmd.Context(), a.console.Stdout, a.console.OutStyle, oldPath, newPath, opts)
+			return closure.Compare(cmd.Context(), a.runner, a.console.Stdout, a.console.OutStyle, oldPath, newPath, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&full, "full", false, "also show packages whose size changed by under 1 MiB")
@@ -361,7 +363,7 @@ func (a *App) gcCmd() *cobra.Command {
 }
 
 func repo(rt rebuild.Runtime) flake.Repo {
-	return flake.Repo{Dir: rt.Config.Flake, Ref: rt.Config.FlakeRef(), Console: rt.Console}
+	return flake.Repo{Dir: rt.Config.Flake, Ref: rt.Config.FlakeRef(), Console: rt.Console, Runner: rt.Runner}
 }
 
 func (a *App) updateCmd() *cobra.Command {

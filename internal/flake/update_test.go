@@ -50,7 +50,7 @@ func setupRepos(t *testing.T) (string, string) {
 
 func repoFor(dir string) (Repo, *bytes.Buffer) {
 	var out bytes.Buffer
-	return Repo{Dir: dir, Ref: "path:" + dir, Console: ui.Console{Streams: proc.Streams{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out}}}, &out
+	return Repo{Dir: dir, Ref: "path:" + dir, Console: ui.Console{Streams: proc.Streams{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out}}, Runner: proc.RunnerFunc(proc.Run)}, &out
 }
 
 func TestCommitLockPushes(t *testing.T) {

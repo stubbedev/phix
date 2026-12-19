@@ -29,7 +29,11 @@ func closureJSON(t *testing.T, top string, sizes map[string]int64, systemPackage
 		refs[i] = storePath(name)
 	}
 	infos[storePath("system-path")] = pathInfo{NarSize: 10, References: refs}
-	infos[storePath(top)] = pathInfo{NarSize: 10, References: []string{storePath("system-path")}}
+	topRefs := []string{storePath("system-path")}
+	for name := range sizes {
+		topRefs = append(topRefs, storePath(name))
+	}
+	infos[storePath(top)] = pathInfo{NarSize: 10, References: topRefs}
 	data, err := json.Marshal(infos)
 	if err != nil {
 		t.Fatal(err)
@@ -84,8 +88,13 @@ func TestRenderWithoutPackageChanges(t *testing.T) {
 }
 
 func TestParseRejectsForeignPaths(t *testing.T) {
-	if _, err := Parse(storePath("x"), []byte(`{"/tmp/x":{"narSize":1}}`)); err == nil {
-		t.Fatal("Parse accepted a closure without its root")
+	twoRoots := `{"` + storePath("a") + `":{"narSize":1},"` + storePath("b") + `":{"narSize":1}}`
+	if _, err := Parse("x", []byte(twoRoots)); err == nil || !strings.Contains(err.Error(), "found 2 paths") {
+		t.Fatalf("Parse of a closure with two roots = %v", err)
+	}
+	cycle := `{"` + storePath("a") + `":{"references":["` + storePath("b") + `"]},"` + storePath("b") + `":{"references":["` + storePath("a") + `"]}}`
+	if _, err := Parse("x", []byte(cycle)); err == nil || !strings.Contains(err.Error(), "found 0 paths") {
+		t.Fatalf("Parse of a closure without a root = %v", err)
 	}
 	if _, err := Parse("/tmp/x", []byte(`{"/tmp/x":{"narSize":1}}`)); err == nil {
 		t.Fatal("Parse accepted a non-store path")

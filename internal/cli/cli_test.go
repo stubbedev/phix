@@ -627,7 +627,7 @@ func TestCompletion(t *testing.T) {
 	}
 	var out, errOut bytes.Buffer
 	app := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errOut}, Terminal{})
-	app.profile = func(config.Platform) string { return filepath.Join(profiles, "system") }
+	app.paths = func(config.Platform) rebuild.Paths { return rebuild.Paths{Profile: filepath.Join(profiles, "system")} }
 	if code := app.Run(context.Background(), []string{"__complete", "rollback", ""}); code != 0 {
 		t.Fatalf("exit %d: %s", code, errOut.String())
 	}

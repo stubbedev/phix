@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,28 +29,24 @@ type pathInfo struct {
 	References  []string `json:"references"`
 }
 
-func pathInfoJSON(ctx context.Context, flags []string, paths ...string) ([]byte, error) {
+func pathInfoJSON(ctx context.Context, r proc.Runner, flags []string, paths ...string) ([]byte, error) {
 	argv := append(nixcmd.Argv("path-info", "--json"), flags...)
-	return proc.OutputQuiet(ctx, proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")})
+	return proc.Output(ctx, proc.Quiet(r), proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")})
 }
 
-func Load(ctx context.Context, root string) (Closure, error) {
-	top, err := filepath.EvalSymlinks(root)
+func Load(ctx context.Context, r proc.Runner, root string) (Closure, error) {
+	out, err := pathInfoJSON(ctx, r, []string{"--recursive"}, root)
 	if err != nil {
-		return Closure{}, fmt.Errorf("resolving %s: %w", root, err)
+		return Closure{}, fmt.Errorf("querying the closure of %s: %w", root, err)
 	}
-	out, err := pathInfoJSON(ctx, []string{"--recursive"}, top)
-	if err != nil {
-		return Closure{}, fmt.Errorf("querying the closure of %s: %w", top, err)
-	}
-	return Parse(top, out)
+	return Parse(root, out)
 }
 
-func ClosureSizes(ctx context.Context, paths []string) (map[string]int64, error) {
+func ClosureSizes(ctx context.Context, r proc.Runner, paths []string) (map[string]int64, error) {
 	if len(paths) == 0 {
 		return map[string]int64{}, nil
 	}
-	out, err := pathInfoJSON(ctx, []string{"--closure-size"}, paths...)
+	out, err := pathInfoJSON(ctx, r, []string{"--closure-size"}, paths...)
 	if err != nil {
 		return nil, fmt.Errorf("querying closure sizes: %w", err)
 	}
@@ -73,13 +69,13 @@ func WriteHeader(w io.Writer, st ui.Style, oldPath, newPath string) {
 	fmt.Fprintf(w, "%s %s\n%s %s\n\n", st.Paint("<<<", ui.Bold, ui.Red), oldPath, st.Paint(">>>", ui.Bold, ui.Green), newPath)
 }
 
-func Compare(ctx context.Context, w io.Writer, st ui.Style, oldPath, newPath string, opts RenderOptions) error {
+func Compare(ctx context.Context, r proc.Runner, w io.Writer, st ui.Style, oldPath, newPath string, opts RenderOptions) error {
 	paths := []string{oldPath, newPath}
 	closures := make([]Closure, len(paths))
 	errs := make([]error, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
-		wg.Go(func() { closures[i], errs[i] = Load(ctx, p) })
+		wg.Go(func() { closures[i], errs[i] = Load(ctx, r, p) })
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
@@ -88,23 +84,29 @@ func Compare(ctx context.Context, w io.Writer, st ui.Style, oldPath, newPath str
 	return Render(w, st, Diff(closures[0], closures[1]), opts)
 }
 
-func Parse(top string, pathInfoJSON []byte) (Closure, error) {
+func Parse(root string, pathInfoJSON []byte) (Closure, error) {
 	var infos map[string]pathInfo
 	if err := json.Unmarshal(pathInfoJSON, &infos); err != nil {
-		return Closure{}, fmt.Errorf("decoding the closure of %s: %w", top, err)
-	}
-	root, ok := infos[top]
-	if !ok {
-		return Closure{}, fmt.Errorf("decoding the closure of %s: the path itself is missing from it", top)
+		return Closure{}, fmt.Errorf("decoding the closure of %s: %w", root, err)
 	}
 	c := Closure{Sizes: make(map[string]int64, len(infos)), Selected: make(map[string]bool)}
+	referenced := make(map[string]bool, len(infos))
 	for path, info := range infos {
 		if !storepath.Valid(path) {
-			return Closure{}, fmt.Errorf("decoding the closure of %s: %q is not a store path", top, path)
+			return Closure{}, fmt.Errorf("decoding the closure of %s: %q is not a store path", root, path)
 		}
 		c.Sizes[path] = info.NarSize
+		for _, ref := range info.References {
+			if ref != path {
+				referenced[ref] = true
+			}
+		}
 	}
-	for _, ref := range root.References {
+	top, err := closureRoot(infos, referenced)
+	if err != nil {
+		return Closure{}, fmt.Errorf("decoding the closure of %s: %w", root, err)
+	}
+	for _, ref := range infos[top].References {
 		if !strings.HasSuffix(ref, systemPathSuffix) {
 			continue
 		}
@@ -113,4 +115,18 @@ func Parse(top string, pathInfoJSON []byte) (Closure, error) {
 		}
 	}
 	return c, nil
+}
+
+func closureRoot(infos map[string]pathInfo, referenced map[string]bool) (string, error) {
+	var roots []string
+	for path := range infos {
+		if !referenced[path] {
+			roots = append(roots, path)
+		}
+	}
+	if len(roots) != 1 {
+		slices.Sort(roots)
+		return "", fmt.Errorf("found %d paths no other path refers to (%s), want exactly the root", len(roots), strings.Join(roots, ", "))
+	}
+	return roots[0], nil
 }

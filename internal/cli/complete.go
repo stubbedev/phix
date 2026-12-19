@@ -29,7 +29,7 @@ func (a *App) generationCompletions(maxArgs int, skip func(rebuild.Generation) b
 		if len(args) >= maxArgs || err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-		gens, err := rebuild.ListGenerations(a.profile(cfg.Platform), "")
+		gens, err := rebuild.ListGenerations(a.paths(cfg.Platform).Profile, "")
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
@@ -48,7 +48,7 @@ func (a *App) completeHostAttrs(cmd *cobra.Command, _ []string, _ string) ([]cob
 	if a.cfgErr != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	attrs, err := rebuild.HostAttrs(cmd.Context(), a.cfg)
+	attrs, err := rebuild.HostAttrs(cmd.Context(), a.runner, a.cfg)
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
@@ -73,7 +73,7 @@ func (a *App) externalCmd(c config.Command) *cobra.Command {
 			return out, cobra.ShellCompDirectiveNoFileComp
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			err := proc.Run(cmd.Context(), a.console.Cmd(append([]string{c.Exec}, args...)...))
+			err := a.runner.Run(cmd.Context(), a.console.Cmd(append([]string{c.Exec}, args...)...))
 			if code, ok := proc.ExitCode(err); ok && code > 0 {
 				return &silentExit{code: code}
 			}

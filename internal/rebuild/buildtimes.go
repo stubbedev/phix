@@ -12,21 +12,12 @@ import (
 	"time"
 
 	"github.com/stubbedev/phix/internal/atomicfile"
-	"github.com/stubbedev/phix/internal/config"
 )
 
 const (
 	buildTimesFile   = "build-times.json"
 	minRecordedBuild = time.Second
 )
-
-func buildTimesPath() (string, error) {
-	dir, err := config.CacheDir()
-	if err != nil {
-		return "", fmt.Errorf("locating the build time cache: %w", err)
-	}
-	return filepath.Join(dir, buildTimesFile), nil
-}
 
 func loadBuildTimes(path string) (map[string]time.Duration, error) {
 	data, err := os.ReadFile(path)

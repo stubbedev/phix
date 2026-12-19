@@ -18,24 +18,25 @@ func Command(argv ...string) []string {
 }
 
 type Session struct {
+	runner proc.Runner
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-func Start(ctx context.Context, c ui.Console) (*Session, error) {
+func Start(ctx context.Context, r proc.Runner, c ui.Console) (*Session, error) {
 	validate := proc.Cmd{Argv: Command("-v"), Stdin: c.Stdin, Stdout: c.Stderr, Stderr: c.Stderr}
-	if err := proc.Run(ctx, validate); err != nil {
+	if err := r.Run(ctx, validate); err != nil {
 		return nil, fmt.Errorf("validating sudo credentials: %w", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	session := &Session{cancel: cancel, done: make(chan struct{})}
-	go session.keepAlive(ctx, c.Log())
+	session := &Session{runner: r, cancel: cancel, done: make(chan struct{})}
+	go session.keepAlive(ctx, c.Log(), refreshInterval)
 	return session, nil
 }
 
-func (s *Session) keepAlive(ctx context.Context, log ui.Printer) {
+func (s *Session) keepAlive(ctx context.Context, log ui.Printer, interval time.Duration) {
 	defer close(s.done)
-	ticker := time.NewTicker(refreshInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -43,7 +44,7 @@ func (s *Session) keepAlive(ctx context.Context, log ui.Printer) {
 			return
 		case <-ticker.C:
 			refresh := proc.Cmd{Argv: Command("-n", "-v"), Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
-			if err := proc.Run(ctx, refresh); err != nil && ctx.Err() == nil {
+			if err := s.runner.Run(ctx, refresh); err != nil && ctx.Err() == nil {
 				log.Warn("refreshing sudo credentials failed, sudo may prompt again: %v", err)
 			}
 		}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/stubbedev/phix/internal/elevate"
+	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 )
@@ -89,24 +90,25 @@ func unitLine(st ui.Style, action unitAction, user bool, units []string) string 
 	return line
 }
 
-func switchToConfiguration(ctx context.Context, c ui.Console, toplevel, action string, installBootloader, verbose bool) error {
+func switchToConfiguration(ctx context.Context, rt Runtime, toplevel, action string, installBootloader, verbose bool) error {
 	argv := []string{"env", "PATH=" + os.Getenv("PATH"), "NIXOS_INSTALL_BOOTLOADER=" + boolFlag(installBootloader)}
 	for _, key := range []string{"LOCALE_ARCHIVE", "NIXOS_NO_CHECK"} {
 		if v, ok := os.LookupEnv(key); ok {
 			argv = append(argv, key+"="+v)
 		}
 	}
-	prefix, err := systemdRun(ctx, c.Streams)
+	prefix, err := systemdRun(ctx, rt)
 	if err != nil {
 		return err
 	}
 	argv = append(argv, prefix...)
 	argv = append(argv, toplevel+"/bin/switch-to-configuration", action)
-	return c.RunIndented(ctx, proc.Cmd{Argv: elevate.Command(argv...), Stdin: c.Stdin}, ui.Verbosity(activationFormat(), verbose))
+	cmd := proc.Cmd{Argv: elevate.Command(argv...), Stdin: rt.Console.Stdin}
+	return indent.Run(ctx, rt.Runner, rt.Console.Log(), cmd, ui.Verbosity(activationFormat(), verbose))
 }
 
-func systemdRun(ctx context.Context, s proc.Streams) ([]string, error) {
-	info, err := os.Stat(systemdRuntimeDir)
+func systemdRun(ctx context.Context, rt Runtime) ([]string, error) {
+	info, err := os.Stat(rt.Paths.Systemd)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -116,7 +118,7 @@ func systemdRun(ctx context.Context, s proc.Streams) ([]string, error) {
 	if !info.IsDir() {
 		return nil, nil
 	}
-	out, err := proc.OutputQuiet(ctx, proc.Cmd{Argv: []string{"systemd-run", "--version"}, Stdin: s.Stdin})
+	out, err := proc.Output(ctx, proc.Quiet(rt.Runner), proc.Cmd{Argv: []string{"systemd-run", "--version"}, Stdin: rt.Console.Stdin})
 	if err != nil {
 		return nil, fmt.Errorf("checking the systemd version: %w", err)
 	}

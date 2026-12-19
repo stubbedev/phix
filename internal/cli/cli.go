@@ -44,7 +44,8 @@ type App struct {
 	cfgPath  string
 	cfgErr   error
 	attr     string
-	profile  func(config.Platform) string
+	runner   proc.Runner
+	paths    func(config.Platform) rebuild.Paths
 }
 
 func Main(args []string) int {
@@ -83,7 +84,8 @@ func New(streams proc.Streams, terminal Terminal) *App {
 	a := &App{
 		console:  ui.Console{Streams: streams, OutStyle: terminal.Stdout, ErrStyle: terminal.Stderr},
 		terminal: terminal,
-		profile:  rebuild.Profile,
+		runner:   proc.RunnerFunc(proc.Run),
+		paths:    rebuild.DefaultPaths,
 	}
 	path, err := config.DefaultPath(os.Getenv)
 	if err == nil {
@@ -149,7 +151,19 @@ func (a *App) runtime() (rebuild.Runtime, error) {
 	if err != nil {
 		return rebuild.Runtime{}, err
 	}
-	return rebuild.Runtime{Config: cfg, Console: a.console, Screen: a.terminal.Screen, Resize: a.terminal.Resize}, nil
+	cacheDir, err := config.CacheDir()
+	if err != nil {
+		return rebuild.Runtime{}, err
+	}
+	return rebuild.Runtime{
+		Config:   cfg,
+		Console:  a.console,
+		Runner:   a.runner,
+		Paths:    a.paths(cfg.Platform),
+		CacheDir: cacheDir,
+		Screen:   a.terminal.Screen,
+		Resize:   a.terminal.Resize,
+	}, nil
 }
 
 func (a *App) root() (*cobra.Command, error) {
