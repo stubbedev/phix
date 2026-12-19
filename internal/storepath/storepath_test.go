@@ -57,3 +57,18 @@ func TestSplitVersion(t *testing.T) {
 		t.Errorf("Package = %q", got)
 	}
 }
+
+func TestIsDrv(t *testing.T) {
+	cases := map[string]bool{
+		Dir + hash + "-hello-1.0" + DrvSuffix:  true,
+		Dir + hash + "-hello-1.0":              false,
+		Dir + hash + "-x/../../etc/passwd.drv": false,
+		"/tmp/" + hash + "-hello.drv":          false,
+		Dir + "short-hello.drv":                false,
+	}
+	for in, want := range cases {
+		if got := IsDrv(in); got != want {
+			t.Errorf("IsDrv(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

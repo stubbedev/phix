@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	Dir     = "/nix/store/"
-	hashLen = 32
+	Dir       = "/nix/store/"
+	DrvSuffix = ".drv"
+	hashLen   = 32
 )
 
 func Valid(p string) bool {
@@ -15,8 +16,10 @@ func Valid(p string) bool {
 	return ok && len(rest) > hashLen+1 && rest[hashLen] == '-' && !strings.Contains(rest, "/")
 }
 
+func IsDrv(p string) bool { return Valid(p) && strings.HasSuffix(p, DrvSuffix) }
+
 func Name(p string) string {
-	base := strings.TrimSuffix(path.Base(p), ".drv")
+	base := strings.TrimSuffix(path.Base(p), DrvSuffix)
 	if len(base) > hashLen && base[hashLen] == '-' {
 		return base[hashLen+1:]
 	}
