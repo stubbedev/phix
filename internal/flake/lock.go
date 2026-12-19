@@ -22,20 +22,54 @@ const (
 	dateLayout  = "2006-01-02"
 )
 
+type repo struct {
+	forge string
+	host  string
+	owner string
+	name  string
+}
+
 type pin struct {
 	id       string
+	rev      string
 	modified time.Time
+	repo     repo
+}
+
+type forgeSpec struct {
+	defaultHost string
+	compare     string
+}
+
+var forges = map[string]forgeSpec{
+	"github": {defaultHost: "github.com", compare: "https://%s/%s/%s/compare/%s...%s"},
+	"gitlab": {defaultHost: "gitlab.com", compare: "https://%s/%s/%s/-/compare/%s...%s"},
+}
+
+func compareURL(old, new pin) string {
+	forge, ok := forges[new.repo.forge]
+	if !ok || old.repo != new.repo || old.rev == "" || new.rev == "" {
+		return ""
+	}
+	host := cmp.Or(new.repo.host, forge.defaultHost)
+	return fmt.Sprintf(forge.compare, host, new.repo.owner, new.repo.name, old.rev, new.rev)
+}
+
+type lockedJSON struct {
+	Type         string `json:"type"`
+	Host         string `json:"host"`
+	Owner        string `json:"owner"`
+	Repo         string `json:"repo"`
+	Rev          string `json:"rev"`
+	NarHash      string `json:"narHash"`
+	LastModified int64  `json:"lastModified"`
 }
 
 type lockFileJSON struct {
 	Root  string `json:"root"`
 	Nodes map[string]struct {
 		Inputs map[string]json.RawMessage `json:"inputs"`
-		Locked *struct {
-			Rev          string `json:"rev"`
-			NarHash      string `json:"narHash"`
-			LastModified int64  `json:"lastModified"`
-		} `json:"locked"`
+		Locked *lockedJSON                `json:"locked"`
 	} `json:"nodes"`
 }
 
@@ -81,7 +115,12 @@ func parsePins(data []byte) (map[string]pin, error) {
 				return fmt.Errorf("input %s points at missing node %q", prefix+name, target)
 			}
 			if l := child.Locked; l != nil {
-				pins[prefix+name] = pin{id: pinID(l.Rev, l.NarHash), modified: time.Unix(l.LastModified, 0).UTC()}
+				pins[prefix+name] = pin{
+					id:       pinID(l.Rev, l.NarHash),
+					rev:      l.Rev,
+					modified: time.Unix(l.LastModified, 0).UTC(),
+					repo:     repo{forge: l.Type, host: l.Host, owner: l.Owner, name: l.Repo},
+				}
 			}
 			if err := walk(target, prefix+name+"/", onPath); err != nil {
 				return err
@@ -160,6 +199,9 @@ func renderChanges(st ui.Style, changes []inputChange) []string {
 		switch c.kind {
 		case changeUpdated:
 			lines[i] = st.Paint(ic.Updated, ui.Cyan) + " " + name + "  " + st.Paint(c.old.id, ui.Faint) + st.Paint(" → ", ui.Gray) + st.Paint(c.new.id, ui.Green) + "  " + st.Paint(dateChange(c.old.modified, c.new.modified), ui.Gray)
+			if url := compareURL(c.old, c.new); url != "" {
+				lines[i] += "  " + st.Paint(url, ui.Cyan)
+			}
 		case changeAdded:
 			lines[i] = st.Paint(ic.Added, ui.Green) + " " + name + "  " + st.Paint(c.new.id, ui.Green) + "  " + st.Paint(c.new.modified.Format(dateLayout), ui.Gray)
 		case changeRemoved:

@@ -856,3 +856,10 @@ func TestTargetHostUsage(t *testing.T) {
 		t.Fatalf("android --target-host exited %d: %s", code, errOut)
 	}
 }
+
+func TestDiffInputsTakesOneRevision(t *testing.T) {
+	h := newHarness(t)
+	if _, errOut, code := h.run("", "diff", "--inputs", "HEAD~1", "HEAD"); code != exitUsage || !strings.Contains(errOut, "at most one git revision") {
+		t.Fatalf("diff --inputs with two revisions exited %d: %s", code, errOut)
+	}
+}

@@ -194,3 +194,32 @@ func (r Repo) push(ctx context.Context) {
 		r.Console.Log().Warn("%s committed locally; push failed, resolve manually: %v", LockFile, err)
 	}
 }
+
+const noInputChanges = "No input changes"
+
+func WriteInputChanges(ctx context.Context, r Repo, w io.Writer, st ui.Style, rev string) error {
+	if rev == "" || strings.HasPrefix(rev, "-") {
+		return fmt.Errorf("comparing %s: %q is not a git revision", LockFile, rev)
+	}
+	out, err := proc.Output(ctx, proc.Quiet(r.Runner), r.git("show", rev+":./"+LockFile))
+	if err != nil {
+		return fmt.Errorf("reading %s at %s: %w", LockFile, rev, err)
+	}
+	before, err := parsePins(out)
+	if err != nil {
+		return fmt.Errorf("parsing %s at %s: %w", LockFile, rev, err)
+	}
+	after, err := readPins(filepath.Join(r.Dir, LockFile))
+	if err != nil {
+		return err
+	}
+	changes := diffPins(before, after)
+	if len(changes) == 0 {
+		fmt.Fprintln(w, st.Paint(noInputChanges, ui.Faint))
+		return nil
+	}
+	for _, line := range renderChanges(st, changes) {
+		fmt.Fprintln(w, line)
+	}
+	return nil
+}

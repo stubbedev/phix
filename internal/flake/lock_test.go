@@ -14,7 +14,7 @@ const lockBefore = `{
   "version": 7,
   "nodes": {
     "root": {"inputs": {"nixpkgs": "nixpkgs", "lys": "lys", "old": "old", "local": "local"}},
-    "nixpkgs": {"locked": {"type": "github", "rev": "aaaaaaaaaaaa", "narHash": "sha256-x", "lastModified": 1794700000}},
+    "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "aaaaaaaaaaaa", "narHash": "sha256-x", "lastModified": 1794700000}},
     "lys": {"inputs": {"nixpkgs": ["nixpkgs"], "mesa": "mesa"}, "locked": {"rev": "1111111111", "lastModified": 1794900000}},
     "mesa": {"locked": {"rev": "cccccccccc", "lastModified": 1794900000}},
     "old": {"inputs": {"dep": "oldDep"}, "locked": {"rev": "dddddddddd", "lastModified": 1794000000}},
@@ -63,6 +63,9 @@ func TestParsePinsSkipsFollowsAndNamesNestedInputs(t *testing.T) {
 	if id := pins["nixpkgs"].id; id != "aaaaaaa" {
 		t.Fatalf("github input id = %q, want the short rev", id)
 	}
+	if r := pins["nixpkgs"].repo; r != (repo{forge: "github", owner: "NixOS", name: "nixpkgs"}) || pins["nixpkgs"].rev != "aaaaaaaaaaaa" {
+		t.Fatalf("github input = %+v", pins["nixpkgs"])
+	}
 }
 
 func TestParsePinsRejectsDanglingInput(t *testing.T) {
@@ -94,15 +97,19 @@ func TestDiffPins(t *testing.T) {
 
 func TestRenderChanges(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 11, d, 12, 0, 0, 0, time.UTC) }
+	github := repo{forge: "github", owner: "NixOS", name: "nixpkgs"}
+	gitlab := repo{forge: "gitlab", host: "git.example", owner: "me", name: "lys"}
 	lines := renderChanges(ui.Style{}, []inputChange{
-		{path: "lys", kind: changeUpdated, old: pin{"a3ba1e5", day(17)}, new: pin{"5d3b1f7", day(18)}},
-		{path: "nixpkgs", kind: changeUpdated, old: pin{"1111111", day(18)}, new: pin{"2222222", day(18)}},
-		{path: "phix", kind: changeAdded, new: pin{"f327bef", day(18)}},
-		{path: "hix", kind: changeRemoved, old: pin{"4f9085f", day(18)}},
+		{path: "lys", kind: changeUpdated, old: pin{id: "a3ba1e5", rev: "a3ba1e5aa", modified: day(17), repo: gitlab}, new: pin{id: "5d3b1f7", rev: "5d3b1f7bb", modified: day(18), repo: gitlab}},
+		{path: "nixpkgs", kind: changeUpdated, old: pin{id: "1111111", rev: "1111111cc", modified: day(18), repo: github}, new: pin{id: "2222222", rev: "2222222dd", modified: day(18), repo: github}},
+		{path: "local", kind: changeUpdated, old: pin{id: "LocalHa", modified: day(18)}, new: pin{id: "LocalHb", modified: day(18)}},
+		{path: "phix", kind: changeAdded, new: pin{id: "f327bef", modified: day(18)}},
+		{path: "hix", kind: changeRemoved, old: pin{id: "4f9085f", modified: day(18)}},
 	})
 	want := []string{
-		"↑ lys      a3ba1e5 → 5d3b1f7  2026-11-17 → 2026-11-18",
-		"↑ nixpkgs  1111111 → 2222222  2026-11-18",
+		"↑ lys      a3ba1e5 → 5d3b1f7  2026-11-17 → 2026-11-18  https://git.example/me/lys/-/compare/a3ba1e5aa...5d3b1f7bb",
+		"↑ nixpkgs  1111111 → 2222222  2026-11-18  https://github.com/NixOS/nixpkgs/compare/1111111cc...2222222dd",
+		"↑ local    LocalHa → LocalHb  2026-11-18",
 		"+ phix     f327bef  2026-11-18",
 		"− hix      4f9085f",
 	}

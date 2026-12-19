@@ -253,3 +253,36 @@ func TestUpdateFails(t *testing.T) {
 		t.Fatalf("failed nix flake update = %v", err)
 	}
 }
+
+func TestWriteInputChanges(t *testing.T) {
+	cases := []struct {
+		name  string
+		rev   string
+		reply proctest.Reply
+		want  string
+		err   string
+	}{
+		{"changed", "HEAD", proctest.Reply{Stdout: newLock}, "↑ nixpkgs  bbbbbbb → aaaaaaa", ""},
+		{"unchanged", "HEAD~2", proctest.Reply{Stdout: oldLock}, noInputChanges + "\n", ""},
+		{"option-like revision", "--output=x", proctest.Reply{}, "", "is not a git revision"},
+		{"missing at revision", "v1", proctest.Reply{Stderr: "fatal: path 'flake.lock' does not exist in 'v1'", Err: proctest.ExitError(128)}, "", "does not exist"},
+		{"corrupt at revision", "HEAD", proctest.Reply{Stdout: "{"}, "", "parsing flake.lock at HEAD"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeRepo(t, true)
+			f.runner.On(c.reply, "show", c.rev+":./"+LockFile)
+			var out bytes.Buffer
+			err := WriteInputChanges(t.Context(), f.repo, &out, ui.Style{}, c.rev)
+			if c.err != "" {
+				if err == nil || !strings.Contains(err.Error(), c.err) {
+					t.Fatalf("err = %v, want %q", err, c.err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out.String(), c.want) {
+				t.Fatalf("WriteInputChanges = %v, output %q, want %q", err, out.String(), c.want)
+			}
+		})
+	}
+}

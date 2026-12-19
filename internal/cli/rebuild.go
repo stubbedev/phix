@@ -32,6 +32,8 @@ const (
 	fullFlag              = "full"
 	jsonFlag              = "json"
 	targetHostFlag        = "target-host"
+	inputsFlag            = "inputs"
+	defaultInputsRev      = "HEAD"
 	fullUsage             = "also show packages whose size changed by under 1 MiB"
 )
 
@@ -318,7 +320,7 @@ func (a *App) generationsCmd() *cobra.Command {
 }
 
 func (a *App) diffCmd() *cobra.Command {
-	var full bool
+	var full, inputs bool
 	cmd := &cobra.Command{
 		Use:   "diff [old] [new]",
 		Short: "Show the package changes between two generations or store paths",
@@ -327,6 +329,8 @@ func (a *App) diffCmd() *cobra.Command {
   phix diff               the previous generation against the current one
   phix diff <old>         <old> against the current generation
   phix diff <old> <new>   <old> against <new>
+  phix diff --` + inputsFlag + ` [rev]    flake input changes from ` + flake.LockFile + ` at a git
+                          revision (default ` + defaultInputsRev + `) to the working tree
 
 A number names a generation of this machine's profile; anything else is
 taken as a store path or a link to one, such as ./result.`,
@@ -334,6 +338,9 @@ taken as a store path or a link to one, such as ./result.`,
 		Args:              maxArgs(2),
 		ValidArgsFunction: a.generationCompletions(2, func(rebuild.Generation) bool { return false }),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if inputs {
+				return a.diffInputs(cmd, args)
+			}
 			cfg, err := a.config()
 			if err != nil {
 				return err
@@ -348,7 +355,23 @@ taken as a store path or a link to one, such as ./result.`,
 		},
 	}
 	cmd.Flags().BoolVar(&full, fullFlag, false, fullUsage)
+	cmd.Flags().BoolVar(&inputs, inputsFlag, false, "compare "+flake.LockFile+" at a git revision with the working tree")
 	return cmd
+}
+
+func (a *App) diffInputs(cmd *cobra.Command, args []string) error {
+	if len(args) > 1 {
+		return usage.Errorf("%s --%s takes at most one git revision, got %d", cmd.CommandPath(), inputsFlag, len(args))
+	}
+	rev := defaultInputsRev
+	if len(args) == 1 {
+		rev = args[0]
+	}
+	rt, err := a.runtime()
+	if err != nil {
+		return err
+	}
+	return flake.WriteInputChanges(cmd.Context(), repo(rt), a.console.Stdout, a.console.OutStyle, rev)
 }
 
 func diffPair(profile string, args []string) (string, string, error) {

@@ -9,6 +9,7 @@ phix switch        # build, show the closure diff, activate
 phix switch --ask  # ... and confirm after the diff, before activating
 phix upgrade       # update flake inputs, commit and push flake.lock, switch
 phix diff [a] [b]  # package diff between generations (default: previous vs current)
+phix diff --inputs [rev]  # flake input changes since a git revision (default: HEAD)
 phix generations   # running and boot generations, versions, closure sizes
 phix secret        # edit, set or rotate a sops secret under secrets/
 phix trust         # add an age, post-quantum age or ssh-ed25519 recipient and re-wrap secrets/*
@@ -27,6 +28,11 @@ evaluating or querying caches. The run ends with `Finished at <time> after
 <elapsed>`, what was built and fetched, and how much came from each
 substituter. Build times are remembered in `~/.cache/phix/build-times.json`
 and shown as estimates next to running builds.
+
+`update` and `upgrade` list the flake inputs that changed, with their old
+and new revision, last-modified dates and, for GitHub and GitLab inputs, a
+compare URL; `phix diff --inputs [rev]` lists the same for the working
+tree's `flake.lock` against the one at a git revision.
 
 `--target-host <ssh destination>` (NixOS) evaluates and builds here, diffs
 against the remote's running system, then copies the closure with `nix copy
