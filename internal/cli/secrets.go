@@ -21,7 +21,7 @@ import (
 )
 
 func (a *App) store(cfg config.Config) sops.Store {
-	return sops.Store{Flake: cfg.Flake, Console: a.console}
+	return sops.Store{Flake: cfg.Flake, Console: a.console, Runner: a.runner}
 }
 
 func shortHostname() (string, error) {

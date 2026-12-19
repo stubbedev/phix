@@ -52,6 +52,7 @@ var (
 type Store struct {
 	Flake   string
 	Console ui.Console
+	Runner  proc.Runner
 }
 
 func (s Store) configPath() string { return filepath.Join(s.Flake, ConfigFile) }
@@ -67,7 +68,7 @@ func (s Store) sops(args ...[]string) proc.Cmd {
 }
 
 func (s Store) runIndented(ctx context.Context, cmd proc.Cmd) error {
-	return indent.Run(ctx, proc.RunnerFunc(proc.Run), s.Console.Log(), cmd, sopsFormat)
+	return indent.Run(ctx, s.Runner, s.Console.Log(), cmd, sopsFormat)
 }
 
 func secretLabel(name string) string { return SecretsDir + "/" + name }
@@ -136,7 +137,7 @@ func (s Store) Decrypt(ctx context.Context, name string) ([]byte, error) {
 	} else if err != nil {
 		return nil, fmt.Errorf("decrypting %s: %w", secretLabel(name), err)
 	}
-	out, err := proc.OutputQuiet(ctx, s.sops([]string{flagDecrypt}, binaryMode, []string{path}))
+	out, err := proc.Output(ctx, proc.Quiet(s.Runner), s.sops([]string{flagDecrypt}, binaryMode, []string{path}))
 	if err != nil {
 		return nil, fmt.Errorf("decrypting %s: %w", secretLabel(name), err)
 	}
@@ -144,7 +145,7 @@ func (s Store) Decrypt(ctx context.Context, name string) ([]byte, error) {
 }
 
 func (s Store) Edit(ctx context.Context, path string) error {
-	return proc.Run(ctx, s.sops(binaryMode, []string{path}))
+	return s.Runner.Run(ctx, s.sops(binaryMode, []string{path}))
 }
 
 func (s Store) Set(ctx context.Context, path string, value []byte) error {
@@ -152,7 +153,7 @@ func (s Store) Set(ctx context.Context, path string, value []byte) error {
 	cmd.Stdin = bytes.NewReader(value)
 	return atomicfile.Replace(path, secretPerm, func(w io.Writer) error {
 		cmd.Stdout = w
-		if err := proc.RunQuiet(ctx, cmd); err != nil {
+		if err := proc.Quiet(s.Runner).Run(ctx, cmd); err != nil {
 			return fmt.Errorf("encrypting %s: %w", path, err)
 		}
 		return nil

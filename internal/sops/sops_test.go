@@ -13,6 +13,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/stubbedev/phix/internal/agekey"
+	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 	"github.com/stubbedev/phix/internal/usage"
 )
@@ -196,7 +197,7 @@ func TestResolveSecret(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := Store{Flake: flake}
+	s := Store{Flake: flake, Runner: proc.RunnerFunc(proc.Run)}
 	cases := map[string]string{"token": "token", "ssh": "ssh.yaml", "new": "new", "ssh.yaml": "ssh.yaml"}
 	for in, want := range cases {
 		got, err := s.ResolveSecret(in)
@@ -258,7 +259,7 @@ func trustFixture(t *testing.T, secrets ...string) (Store, map[string][]byte) {
 	}
 	var buf bytes.Buffer
 	console := ui.Console{Stdout: &buf, Stderr: &buf, OutStyle: ui.NewStyle(false, nil), ErrStyle: ui.NewStyle(false, nil)}
-	return Store{Flake: flake, Console: console}, files
+	return Store{Flake: flake, Console: console, Runner: proc.RunnerFunc(proc.Run)}, files
 }
 
 func TestTrustRewrapsEverySecretAsBinary(t *testing.T) {
