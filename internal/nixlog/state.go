@@ -42,7 +42,6 @@ type Derivation struct {
 	Start    time.Time
 	Estimate time.Duration
 	Failure  Failure
-	inputs   []string
 }
 
 type Failure struct {
@@ -304,13 +303,13 @@ func (s *State) Apply(e Event, now time.Time, out []Line) ([]Line, error) {
 	return out, nil
 }
 
-func (s *State) intern(b []byte) string {
-	if v, ok := s.interned[string(b)]; ok {
-		return v
+func intern[T string | []byte](interned map[string]string, v T) string {
+	if s, ok := interned[string(v)]; ok {
+		return s
 	}
-	v := string(b)
-	s.interned[v] = v
-	return v
+	s := string(v)
+	interned[s] = s
+	return s
 }
 
 func (s *State) setStatus(d *Derivation, status Status) {
@@ -391,15 +390,16 @@ func (s *State) derivation(drvPath string) (*Derivation, error) {
 			return nil, err
 		}
 	}
+	drvPath = intern(s.interned, drvPath)
 	d := &Derivation{
 		Path:     drvPath,
 		Name:     storepath.Name(drvPath),
 		Estimate: s.opts.Estimates[storepath.Package(drvPath)],
-		inputs:   inputs,
 	}
 	s.setStatus(d, Planned)
 	s.drvs[drvPath] = d
 	for _, in := range inputs {
+		in = intern(s.interned, in)
 		s.consumers[in] = append(s.consumers[in], drvPath)
 	}
 	return d, nil
@@ -424,7 +424,7 @@ func (s *State) start(e Event, now time.Time, out []Line) ([]Line, error) {
 	case ActivityCopyPath:
 		a.name = activityName(e)
 		from, _ := e.StringField(1)
-		s.transfers[e.ID] = &Transfer{Name: a.name, Substituter: s.intern(substituterName(from)), Start: now}
+		s.transfers[e.ID] = &Transfer{Name: a.name, Substituter: intern(s.interned, substituterName(from)), Start: now}
 	case ActivityFileTransfer:
 		if t, id := s.transferOf(a); t != nil {
 			t.downloading++
@@ -479,7 +479,7 @@ func (s *State) result(e Event, now time.Time, out []Line) []Line {
 		}
 	case ResultSetPhase:
 		if phase, ok := e.StringField(0); ok && a.drv != "" {
-			s.drvs[a.drv].Phase = s.intern(phase)
+			s.drvs[a.drv].Phase = intern(s.interned, phase)
 		}
 	case ResultBuildLogLine, ResultPostBuildLogLine:
 		line, ok := e.StringField(0)
