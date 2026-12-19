@@ -34,11 +34,14 @@ func TestVerbProperties(t *testing.T) {
 		if v.Activates() != activating[v] {
 			t.Errorf("%s.Activates() = %v", v, v.Activates())
 		}
-		if NeedsRoot(config.Android, v) {
-			t.Errorf("NeedsRoot(android, %s) = true", v)
+		android := Runtime{Config: config.Config{Platform: config.Android}, Target: Local{}}
+		nixos := Runtime{Config: config.Config{Platform: config.NixOS}, Target: Local{}}
+		remote := Runtime{Config: config.Config{Platform: config.NixOS}, Target: SSH{destination: "host"}}
+		if NeedsRoot(android, v) || NeedsRoot(remote, v) {
+			t.Errorf("NeedsRoot(android or a target host, %s) = true", v)
 		}
-		if NeedsRoot(config.NixOS, v) != activating[v] {
-			t.Errorf("NeedsRoot(nixos, %s) = %v", v, NeedsRoot(config.NixOS, v))
+		if NeedsRoot(nixos, v) != activating[v] {
+			t.Errorf("NeedsRoot(nixos, %s) = %v", v, NeedsRoot(nixos, v))
 		}
 	}
 	if BuildVM.nixosAttr() != "config.system.build.vm" || Switch.nixosAttr() != "config.system.build.toplevel" {
@@ -344,7 +347,7 @@ func TestDiffModes(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "never-built")
 	run := func(mode DiffMode) (string, error) {
 		var out bytes.Buffer
-		rt := Runtime{Console: ui.Console{Stdout: &out, Stderr: &out}, Runner: new(proctest.Runner)}
+		rt := Runtime{Console: ui.Console{Stdout: &out, Stderr: &out}, Runner: new(proctest.Runner), Target: Local{}}
 		err := diffClosures(t.Context(), rt, current, missing, DiffOptions{Mode: mode})
 		return out.String(), err
 	}
@@ -357,7 +360,7 @@ func TestDiffModes(t *testing.T) {
 	if _, err := run(DiffAlways); err == nil || !strings.Contains(err.Error(), "never-built") {
 		t.Fatalf("always: %v", err)
 	}
-	if err := diffClosures(t.Context(), Runtime{}, filepath.Join(current, "absent"), missing, DiffOptions{Mode: DiffAlways}); err != nil {
+	if err := diffClosures(t.Context(), Runtime{Target: Local{}}, filepath.Join(current, "absent"), missing, DiffOptions{Mode: DiffAlways}); err != nil {
 		t.Fatalf("no current generation: %v", err)
 	}
 }
@@ -407,9 +410,9 @@ func TestActivationFormat(t *testing.T) {
 func TestDoneMessages(t *testing.T) {
 	profile := generationsFixture(t)
 	var out bytes.Buffer
-	c := ui.Console{Stderr: &out}
+	rt := Runtime{Console: ui.Console{Stderr: &out}, Target: Local{}, Paths: Paths{Profile: profile}}
 	for _, v := range []Verb{Switch, Boot, Test, DryActivate} {
-		if err := printActivated(c, v, profile); err != nil {
+		if err := printActivated(t.Context(), rt, v); err != nil {
 			t.Fatal(err)
 		}
 	}

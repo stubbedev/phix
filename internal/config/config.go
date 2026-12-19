@@ -42,6 +42,7 @@ type platformSpec struct {
 	profile        string
 	running        string
 	rootProfile    bool
+	targetHost     bool
 }
 
 var platformSpecs = [...]platformSpec{
@@ -52,6 +53,7 @@ var platformSpecs = [...]platformSpec{
 		profile:        profilesDir + "system",
 		running:        "/run/current-system",
 		rootProfile:    true,
+		targetHost:     true,
 	},
 	Android: {
 		name:           "android",
@@ -82,6 +84,8 @@ func (p Platform) Profile() string { return p.spec().profile }
 func (p Platform) RunningLink() string { return p.spec().running }
 
 func (p Platform) RootProfile() bool { return p.spec().rootProfile }
+
+func (p Platform) TargetHost() bool { return p.spec().targetHost }
 
 func ParsePlatform(s string) (Platform, error) {
 	names := make([]string, 0, len(platformSpecs)-1)

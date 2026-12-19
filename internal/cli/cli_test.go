@@ -838,3 +838,21 @@ func TestPreSwitchHookFailureNamesTheHook(t *testing.T) {
 		t.Fatalf("hook output not shown: %q", errOut.String())
 	}
 }
+
+func TestTargetHostUsage(t *testing.T) {
+	h := newHarness(t)
+	if _, errOut, code := h.run("", "switch", "--target-host", "-oProxyCommand=x"); code != exitUsage || !strings.Contains(errOut, "not an ssh destination") {
+		t.Fatalf("bad destination exited %d: %s", code, errOut)
+	}
+	cfgPath := os.Getenv(config.EnvConfig)
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, bytes.Replace(data, []byte("platform: nixos"), []byte("platform: android"), 1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := h.run("", "switch", "--target-host", "box"); code != exitUsage || !strings.Contains(errOut, "unavailable on nix-on-droid") {
+		t.Fatalf("android --target-host exited %d: %s", code, errOut)
+	}
+}

@@ -28,6 +28,14 @@ evaluating or querying caches. The run ends with `Finished at <time> after
 substituter. Build times are remembered in `~/.cache/phix/build-times.json`
 and shown as estimates next to running builds.
 
+`--target-host <ssh destination>` (NixOS) evaluates and builds here, diffs
+against the remote's running system, then copies the closure with `nix copy
+--to ssh://<destination>` and sets the system profile and runs
+`switch-to-configuration` there through `ssh` and `sudo`. The verbs keep
+their meaning; `build`, `dry-build` and the VM verbs only build locally.
+Copying unsigned paths needs your user to be trusted by the remote nix
+daemon, as with `nixos-rebuild --target-host`.
+
 `--diff never|always` skips the closure diff or makes a failing one fatal (by
 default it only warns). Activation and hook output is condensed to warnings,
 errors, unit changes and the bootloader status; the rest is printed only if

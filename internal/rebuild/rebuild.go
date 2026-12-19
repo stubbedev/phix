@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,6 +43,7 @@ type Runtime struct {
 	Runner   proc.Runner
 	Paths    Paths
 	CacheDir string
+	Target   Target
 	Now      func() time.Time
 	Screen   ui.Size
 	Resize   <-chan ui.Size
@@ -97,8 +97,8 @@ type Options struct {
 	Detail     Detail
 }
 
-func NeedsRoot(p config.Platform, v Verb) bool {
-	return p.RootProfile() && v.Activates()
+func NeedsRoot(rt Runtime, v Verb) bool {
+	return rt.Target.elevatesLocally() && rt.Config.Platform.RootProfile() && v.Activates()
 }
 
 type platformFlow struct {
@@ -152,6 +152,9 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		if err := approve(ctx, opts, spec.question, path); err != nil {
 			return "", err
 		}
+		if err := rt.Target.deliver(ctx, rt, path); err != nil {
+			return "", err
+		}
 	}
 	if spec.setsProfile {
 		if err := setProfile(ctx, rt, path); err != nil {
@@ -166,7 +169,7 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 	if err := switchToConfiguration(ctx, rt, path, v, activation{bootloader: opts.Bootloader, detail: opts.Detail}); err != nil {
 		return "", err
 	}
-	return path, printActivated(rt.Console, v, rt.Paths.Profile)
+	return path, printActivated(ctx, rt, v)
 }
 
 func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
@@ -196,23 +199,29 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, opts.Detail.Format(activationFormat())); err != nil {
 			return "", err
 		}
-		return path, printActivated(rt.Console, v, rt.Paths.Profile)
+		return path, printActivated(ctx, rt, v)
 	}
 	printResult(rt.Console, "The new configuration is", path)
 	return path, nil
 }
 
-func printActivated(c ui.Console, v Verb, profile string) error {
+func printActivated(ctx context.Context, rt Runtime, v Verb) error {
 	spec := v.spec()
+	log := rt.Console.Log()
 	if !spec.setsProfile {
-		c.Log().Done("%s", spec.done(0))
+		log.Done("%s", spec.done(0))
 		return nil
 	}
-	id, err := currentGeneration(profile)
+	profile := rt.Paths.Profile
+	target, err := rt.Target.readLink(ctx, rt, profile)
+	if err != nil {
+		return fmt.Errorf("reading the current generation of %s: %w", profile, err)
+	}
+	id, err := linkedGeneration(profile, target)
 	if err != nil {
 		return err
 	}
-	c.Log().Done("%s", spec.done(id))
+	log.Done("%s", spec.done(id))
 	return nil
 }
 
@@ -341,13 +350,12 @@ func diffClosures(ctx context.Context, rt Runtime, current, next string, opts Di
 	if opts.Mode == DiffNever {
 		return nil
 	}
-	if _, err := os.Stat(current); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("checking the current generation %s: %w", current, err)
+	exists, err := rt.Target.isDir(ctx, rt, current)
+	if err != nil || !exists {
+		return err
 	}
 	c.Log().StepWith(c.ErrStyle.Icons().Diff, "Comparing changes")
-	err := closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, current, next, opts.Render)
+	err = compareWithCurrent(ctx, rt, current, next, opts)
 	if err != nil && opts.Mode == DiffAuto {
 		c.Log().Warn("skipping the closure diff (--diff always makes this fatal): %v", err)
 		return nil
@@ -355,11 +363,20 @@ func diffClosures(ctx context.Context, rt Runtime, current, next string, opts Di
 	return err
 }
 
+func compareWithCurrent(ctx context.Context, rt Runtime, current, next string, opts DiffOptions) error {
+	old, err := rt.Target.source(ctx, rt, current)
+	if err != nil {
+		return err
+	}
+	c := rt.Console
+	return closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, old, closure.Source{Path: next}, opts.Render)
+}
+
 func setProfile(ctx context.Context, rt Runtime, toplevel string) error {
 	if _, err := os.Stat(filepath.Join(toplevel, nixosVersion)); err != nil {
 		return fmt.Errorf("refusing to activate %s, it does not look like a NixOS system: %w", toplevel, err)
 	}
-	argv := elevate.Command(nixEnv, profileFlag, rt.Paths.Profile, "--set", toplevel)
+	argv := rt.Target.elevated(nixEnv, profileFlag, rt.Paths.Profile, "--set", toplevel)
 	return indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable)
 }
 
@@ -383,9 +400,9 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 
 func rollbackNixOS(ctx context.Context, rt Runtime, generation int) error {
 	profile := rt.Paths.Profile
-	argv := elevate.Command(nixEnv, "--rollback", profileFlag, profile)
+	argv := rt.Target.elevated(nixEnv, "--rollback", profileFlag, profile)
 	if generation > 0 {
-		argv = elevate.Command(nixEnv, "--switch-generation", strconv.Itoa(generation), profileFlag, profile)
+		argv = rt.Target.elevated(nixEnv, "--switch-generation", strconv.Itoa(generation), profileFlag, profile)
 	}
 	rt.Console.Log().Step("Rolling back the system profile")
 	if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable); err != nil {
@@ -395,7 +412,7 @@ func rollbackNixOS(ctx context.Context, rt Runtime, generation int) error {
 	if err := switchToConfiguration(ctx, rt, profile, Switch, activation{}); err != nil {
 		return err
 	}
-	return printActivated(rt.Console, Switch, profile)
+	return printActivated(ctx, rt, Switch)
 }
 
 func rollbackAndroid(ctx context.Context, rt Runtime, generation int) error {

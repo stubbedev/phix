@@ -24,6 +24,25 @@ const (
 	referencesField  = "references"
 )
 
+type Source struct {
+	Path  string
+	Store string
+}
+
+func (s Source) String() string {
+	if s.Store == "" {
+		return s.Path
+	}
+	return s.Path + " on " + s.Store
+}
+
+func (s Source) flags() []string {
+	if s.Store == "" {
+		return nil
+	}
+	return []string{"--store", s.Store}
+}
+
 type Closure struct {
 	Sizes    map[string]int64
 	Selected map[string]bool
@@ -35,9 +54,9 @@ func queryPathInfo(ctx context.Context, r proc.Runner, flags []string, paths []s
 	return proc.Stream(ctx, proc.Quiet(r), cmd, decode)
 }
 
-func Load(ctx context.Context, r proc.Runner, root string) (Closure, error) {
+func Load(ctx context.Context, r proc.Runner, root Source) (Closure, error) {
 	var c Closure
-	err := queryPathInfo(ctx, r, []string{"--recursive"}, []string{root}, func(in io.Reader) error {
+	err := queryPathInfo(ctx, r, append(root.flags(), "--recursive"), []string{root.Path}, func(in io.Reader) error {
 		var err error
 		c, err = decodeClosure(in)
 		return err
@@ -76,8 +95,8 @@ func WriteHeader(w io.Writer, st ui.Style, oldPath, newPath string) {
 	fmt.Fprintf(w, "%s %s\n%s %s\n\n", st.Paint("<<<", ui.Bold, ui.Red), oldPath, st.Paint(">>>", ui.Bold, ui.Green), newPath)
 }
 
-func Compare(ctx context.Context, r proc.Runner, w io.Writer, st ui.Style, oldPath, newPath string, opts RenderOptions) error {
-	paths := []string{oldPath, newPath}
+func Compare(ctx context.Context, r proc.Runner, w io.Writer, st ui.Style, oldPath, newPath Source, opts RenderOptions) error {
+	paths := []Source{oldPath, newPath}
 	closures := make([]Closure, len(paths))
 	errs := make([]error, len(paths))
 	var wg sync.WaitGroup

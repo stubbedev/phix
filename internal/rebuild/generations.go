@@ -97,11 +97,7 @@ func ListGenerations(profile, runningLink string) ([]Generation, error) {
 	return gens, nil
 }
 
-func currentGeneration(profile string) (int, error) {
-	target, err := os.Readlink(profile)
-	if err != nil {
-		return 0, fmt.Errorf("reading the current generation of %s: %w", profile, err)
-	}
+func linkedGeneration(profile, target string) (int, error) {
 	id, ok := generationID(filepath.Base(profile), filepath.Base(target))
 	if !ok {
 		return 0, fmt.Errorf("profile link %s points at %s, not a generation", profile, target)

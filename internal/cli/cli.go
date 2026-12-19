@@ -170,6 +170,7 @@ func (a *App) runtime() (rebuild.Runtime, error) {
 		Runner:   a.runner,
 		Paths:    a.paths(cfg.Platform),
 		CacheDir: cacheDir,
+		Target:   rebuild.Local{},
 		Now:      time.Now,
 		Screen:   a.terminal.Screen,
 		Resize:   a.terminal.Resize,

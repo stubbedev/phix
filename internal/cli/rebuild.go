@@ -31,6 +31,7 @@ const (
 	diffFullFlag          = "diff-full"
 	fullFlag              = "full"
 	jsonFlag              = "json"
+	targetHostFlag        = "target-host"
 	fullUsage             = "also show packages whose size changed by under 1 MiB"
 )
 
@@ -44,6 +45,7 @@ var (
 
 type rebuildFlags struct {
 	nix               *nixFlags
+	targetHost        string
 	installBootloader bool
 	ask               bool
 	diff              rebuild.DiffOptions
@@ -67,6 +69,7 @@ func (v diffModeValue) Set(s string) error {
 func addRebuildFlags(cmd *cobra.Command, v rebuild.Verb) (*rebuildFlags, error) {
 	f := &rebuildFlags{nix: addNixFlags(cmd)}
 	fs := cmd.Flags()
+	fs.StringVar(&f.targetHost, targetHostFlag, "", "build here, then copy, diff and activate on this ssh destination (NixOS)")
 	if v.Activates() {
 		fs.BoolVar(&f.installBootloader, installBootloaderFlag, false, "reinstall the bootloader")
 		fs.BoolVar(&f.ask, askFlag, false, "ask for confirmation after the closure diff, before activating")
@@ -132,7 +135,7 @@ func (a *App) rebuildCmd(v rebuild.Verb) (*cobra.Command, error) {
 		if err != nil {
 			return err
 		}
-		rt, err := a.runtime()
+		rt, err := a.rebuildRuntime(flags)
 		if err != nil {
 			return err
 		}
@@ -143,8 +146,24 @@ func (a *App) rebuildCmd(v rebuild.Verb) (*cobra.Command, error) {
 	return cmd, nil
 }
 
+func (a *App) rebuildRuntime(f *rebuildFlags) (rebuild.Runtime, error) {
+	rt, err := a.runtime()
+	if err != nil || f.targetHost == "" {
+		return rt, err
+	}
+	if !rt.Config.Platform.TargetHost() {
+		return rebuild.Runtime{}, usage.Errorf("--%s: unavailable on %s", targetHostFlag, rt.Config.Platform.Label())
+	}
+	target, err := rebuild.ParseSSH(f.targetHost)
+	if err != nil {
+		return rebuild.Runtime{}, usage.Wrap(fmt.Errorf("--%s: %w", targetHostFlag, err))
+	}
+	rt.Target = target
+	return rt, nil
+}
+
 func withRoot(ctx context.Context, rt rebuild.Runtime, v rebuild.Verb, fn func() error) error {
-	if !rebuild.NeedsRoot(rt.Config.Platform, v) {
+	if !rebuild.NeedsRoot(rt, v) {
 		return fn()
 	}
 	session, err := elevate.Start(ctx, rt.Runner, rt.Console)
@@ -325,7 +344,7 @@ taken as a store path or a link to one, such as ./result.`,
 			}
 			opts := closure.RenderOptions{Full: full, FullFlag: "--" + fullFlag}
 			closure.WriteHeader(a.console.Stdout, a.console.OutStyle, oldPath, newPath)
-			return closure.Compare(cmd.Context(), a.runner, a.console.Stdout, a.console.OutStyle, oldPath, newPath, opts)
+			return closure.Compare(cmd.Context(), a.runner, a.console.Stdout, a.console.OutStyle, closure.Source{Path: oldPath}, closure.Source{Path: newPath}, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&full, fullFlag, false, fullUsage)
@@ -405,7 +424,7 @@ func (a *App) upgradeCmd() (*cobra.Command, error) {
 		if err != nil {
 			return err
 		}
-		rt, err := a.runtime()
+		rt, err := a.rebuildRuntime(flags)
 		if err != nil {
 			return err
 		}

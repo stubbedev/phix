@@ -89,6 +89,7 @@ func (h *host) runtime(platform config.Platform) Runtime {
 		Runner:   h.runner,
 		Paths:    h.paths,
 		CacheDir: filepath.Join(h.dir, "cache"),
+		Target:   Local{},
 		Now:      time.Now,
 	}
 }

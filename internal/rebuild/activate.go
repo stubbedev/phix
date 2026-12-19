@@ -2,15 +2,11 @@ package rebuild
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/stubbedev/phix/internal/elevate"
 	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
@@ -115,38 +111,31 @@ type activation struct {
 }
 
 func switchToConfiguration(ctx context.Context, rt Runtime, toplevel string, v Verb, a activation) error {
-	argv := []string{"env", "PATH=" + os.Getenv("PATH"), "NIXOS_INSTALL_BOOTLOADER=" + bootloaderEnv[a.bootloader]}
-	for _, key := range []string{"LOCALE_ARCHIVE", "NIXOS_NO_CHECK"} {
-		if v, ok := os.LookupEnv(key); ok {
-			argv = append(argv, key+"="+v)
-		}
-	}
+	argv := append([]string{"env"}, rt.Target.activationEnv()...)
+	argv = append(argv, "NIXOS_INSTALL_BOOTLOADER="+bootloaderEnv[a.bootloader])
 	prefix, err := systemdRunWrapper(ctx, rt)
 	if err != nil {
 		return err
 	}
 	argv = append(argv, prefix...)
 	argv = append(argv, toplevel+"/bin/switch-to-configuration", v.String())
-	cmd := proc.Cmd{Argv: elevate.Command(argv...), Stdin: rt.Console.Stdin}
+	cmd := proc.Cmd{Argv: rt.Target.elevated(argv...), Stdin: rt.Console.Stdin}
 	return indent.Run(ctx, rt.Runner, rt.Console.Log(), cmd, a.detail.Format(activationFormat()))
 }
 
 func systemdRunWrapper(ctx context.Context, rt Runtime) ([]string, error) {
-	info, err := os.Stat(rt.Paths.Systemd)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	running, err := rt.Target.isDir(ctx, rt, rt.Paths.Systemd)
 	if err != nil {
 		return nil, fmt.Errorf("checking for a running systemd: %w", err)
 	}
-	if !info.IsDir() {
+	if !running {
 		return nil, nil
 	}
-	out, err := proc.Output(ctx, proc.Quiet(rt.Runner), proc.Cmd{Argv: []string{systemdRun, "--version"}, Stdin: rt.Console.Stdin})
+	out, err := rt.Target.output(ctx, rt, systemdRun, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("checking the systemd version: %w", err)
 	}
-	version, err := parseSystemdVersion(out)
+	version, err := parseSystemdVersion([]byte(out))
 	if err != nil {
 		return nil, err
 	}
