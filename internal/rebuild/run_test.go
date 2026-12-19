@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stubbedev/phix/internal/config"
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/proc/proctest"
 	"github.com/stubbedev/phix/internal/storepath"
@@ -32,6 +33,8 @@ type host struct {
 	current string
 }
 
+const nixVersion = "nix (Nix) 2.35.6\n"
+
 func newHost(t *testing.T, platform config.Platform) *host {
 	t.Helper()
 	dir := t.TempDir()
@@ -39,7 +42,8 @@ func newHost(t *testing.T, platform config.Platform) *host {
 		t.Fatal(err)
 	}
 	name := filepath.Base(platform.Profile())
-	h := &host{t: t, dir: dir, runner: new(proctest.Runner), paths: Paths{
+	runner := new(proctest.Runner).On(proctest.Reply{Stdout: nixVersion}, nixcmd.Program, nixcmd.VersionFlag)
+	h := &host{t: t, dir: dir, runner: runner, paths: Paths{
 		Profile: filepath.Join(dir, "profiles", name),
 		Systemd: filepath.Join(dir, "run", "systemd", "system"),
 	}}
@@ -87,6 +91,7 @@ func (h *host) runtime(platform config.Platform) Runtime {
 		Config:   config.Config{Flake: "/flake", Platform: platform, Attr: "desktop"},
 		Console:  ui.Console{Stdin: strings.NewReader(""), Stdout: &h.stdout, Stderr: &h.stderr},
 		Runner:   h.runner,
+		Nix:      nixcmd.New(h.runner),
 		Paths:    h.paths,
 		CacheDir: filepath.Join(h.dir, "cache"),
 		Target:   Local{},
@@ -124,6 +129,10 @@ func (h *host) expectSetProfile(next string) {
 	h.runner.On(proctest.Reply{Do: func(proc.Cmd) { h.link(2, next) }}, "nix-env", "-p", h.paths.Profile, "--set", next)
 }
 
+func probesNixVersion(argv []string) bool {
+	return proctest.Contains(argv, nixcmd.Program, nixcmd.VersionFlag)
+}
+
 func step(argv []string) string {
 	switch {
 	case proctest.Contains(argv, "build"):
@@ -143,6 +152,9 @@ func step(argv []string) string {
 func (h *host) steps() []string {
 	var out []string
 	for _, argv := range h.runner.Argvs() {
+		if probesNixVersion(argv) {
+			continue
+		}
 		out = append(out, step(argv))
 	}
 	return out
@@ -493,15 +505,25 @@ func TestHostAttrsAndRepl(t *testing.T) {
 }
 
 func TestAddClosureSizes(t *testing.T) {
-	runner := new(proctest.Runner).On(proctest.Reply{Stdout: `{"/nix/store/a":{"closureSize":5},"/nix/store/b":{"closureSize":7}}`}, "--closure-size")
+	runner := new(proctest.Runner).
+		On(proctest.Reply{Stdout: nixVersion}, nixcmd.Program, nixcmd.VersionFlag).
+		On(proctest.Reply{Stdout: `{"/nix/store/a":{"closureSize":5},"/nix/store/b":{"closureSize":7}}`}, "--closure-size")
+	nix := nixcmd.New(runner)
 	gens := []Generation{{Path: "/nix/store/a"}, {Path: "/nix/store/b"}}
-	if err := AddClosureSizes(t.Context(), runner, gens); err != nil {
+	if err := AddClosureSizes(t.Context(), nix, gens); err != nil {
 		t.Fatal(err)
 	}
 	if gens[0].ClosureSize != 5 || gens[1].ClosureSize != 7 {
 		t.Fatalf("sizes = %+v", gens)
 	}
-	if err := AddClosureSizes(t.Context(), runner, []Generation{{Path: "/nix/store/c"}}); err == nil {
+	jsonFlags, err := nix.StoreInfoJSON(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if argvs := runner.Argvs(); !proctest.Contains(argvs[len(argvs)-1], append([]string{"path-info"}, jsonFlags...)...) {
+		t.Fatalf("path-info argv %q lacks %q", argvs[len(argvs)-1], jsonFlags)
+	}
+	if err := AddClosureSizes(t.Context(), nix, []Generation{{Path: "/nix/store/c"}}); err == nil {
 		t.Fatal("AddClosureSizes accepted a missing path")
 	}
 }

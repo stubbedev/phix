@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/stubbedev/phix/internal/closure"
-	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 )
 
@@ -140,12 +139,12 @@ func DefaultDiffPair(profile string) (string, string, error) {
 	return previous, profile, nil
 }
 
-func AddClosureSizes(ctx context.Context, r proc.Runner, gens []Generation) error {
+func AddClosureSizes(ctx context.Context, nix closure.Nix, gens []Generation) error {
 	paths := make([]string, len(gens))
 	for i, g := range gens {
 		paths[i] = g.Path
 	}
-	sizes, err := closure.ClosureSizes(ctx, r, paths)
+	sizes, err := closure.ClosureSizes(ctx, nix, paths)
 	if err != nil {
 		return err
 	}

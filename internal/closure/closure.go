@@ -48,15 +48,24 @@ type Closure struct {
 	Selected map[string]bool
 }
 
-func queryPathInfo(ctx context.Context, r proc.Runner, flags []string, paths []string, decode func(io.Reader) error) error {
-	argv := append(nixcmd.Argv("path-info", "--json"), flags...)
-	cmd := proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")}
-	return proc.Stream(ctx, proc.Quiet(r), cmd, decode)
+type Nix interface {
+	proc.Runner
+	StoreInfoJSON(ctx context.Context) ([]string, error)
 }
 
-func Load(ctx context.Context, r proc.Runner, root Source) (Closure, error) {
+func queryPathInfo(ctx context.Context, nix Nix, flags []string, paths []string, decode func(io.Reader) error) error {
+	jsonFlags, err := nix.StoreInfoJSON(ctx)
+	if err != nil {
+		return err
+	}
+	argv := append(nixcmd.Argv("path-info"), jsonFlags...)
+	argv = append(append(argv, flags...), paths...)
+	return proc.Stream(ctx, proc.Quiet(nix), proc.Cmd{Argv: argv, Stdin: strings.NewReader("")}, decode)
+}
+
+func Load(ctx context.Context, nix Nix, root Source) (Closure, error) {
 	var c Closure
-	err := queryPathInfo(ctx, r, append(root.flags(), "--recursive"), []string{root.Path}, func(in io.Reader) error {
+	err := queryPathInfo(ctx, nix, append(root.flags(), "--recursive"), []string{root.Path}, func(in io.Reader) error {
 		var err error
 		c, err = decodeClosure(in)
 		return err
@@ -67,14 +76,14 @@ func Load(ctx context.Context, r proc.Runner, root Source) (Closure, error) {
 	return c, nil
 }
 
-func ClosureSizes(ctx context.Context, r proc.Runner, paths []string) (map[string]int64, error) {
+func ClosureSizes(ctx context.Context, nix Nix, paths []string) (map[string]int64, error) {
 	if len(paths) == 0 {
 		return map[string]int64{}, nil
 	}
 	var infos map[string]struct {
 		ClosureSize int64 `json:"closureSize"`
 	}
-	err := queryPathInfo(ctx, r, []string{"--closure-size"}, paths, func(in io.Reader) error {
+	err := queryPathInfo(ctx, nix, []string{"--closure-size"}, paths, func(in io.Reader) error {
 		return jsonv2.UnmarshalRead(in, &infos)
 	})
 	if err != nil {
@@ -95,13 +104,13 @@ func WriteHeader(w io.Writer, st ui.Style, oldPath, newPath string) {
 	fmt.Fprintf(w, "%s %s\n%s %s\n\n", st.Paint("<<<", ui.Bold, ui.Red), oldPath, st.Paint(">>>", ui.Bold, ui.Green), newPath)
 }
 
-func Compare(ctx context.Context, r proc.Runner, w io.Writer, st ui.Style, oldPath, newPath Source, opts RenderOptions) error {
+func Compare(ctx context.Context, nix Nix, w io.Writer, st ui.Style, oldPath, newPath Source, opts RenderOptions) error {
 	paths := []Source{oldPath, newPath}
 	closures := make([]Closure, len(paths))
 	errs := make([]error, len(paths))
 	var wg sync.WaitGroup
 	for i, p := range paths {
-		wg.Go(func() { closures[i], errs[i] = Load(ctx, r, p) })
+		wg.Go(func() { closures[i], errs[i] = Load(ctx, nix, p) })
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {

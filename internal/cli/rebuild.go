@@ -306,7 +306,7 @@ func (a *App) generationsCmd() *cobra.Command {
 					return err
 				}
 			}
-			if err := rebuild.AddClosureSizes(cmd.Context(), a.runner, gens); err != nil {
+			if err := rebuild.AddClosureSizes(cmd.Context(), a.nix, gens); err != nil {
 				return err
 			}
 			if asJSON {
@@ -351,7 +351,7 @@ taken as a store path or a link to one, such as ./result.`,
 			}
 			opts := closure.RenderOptions{Full: full, FullFlag: "--" + fullFlag}
 			closure.WriteHeader(a.console.Stdout, a.console.OutStyle, oldPath, newPath)
-			return closure.Compare(cmd.Context(), a.runner, a.console.Stdout, a.console.OutStyle, closure.Source{Path: oldPath}, closure.Source{Path: newPath}, opts)
+			return closure.Compare(cmd.Context(), a.nix, a.console.Stdout, a.console.OutStyle, closure.Source{Path: oldPath}, closure.Source{Path: newPath}, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&full, fullFlag, false, fullUsage)

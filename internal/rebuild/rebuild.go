@@ -41,6 +41,7 @@ type Runtime struct {
 	Config   config.Config
 	Console  ui.Console
 	Runner   proc.Runner
+	Nix      closure.Nix
 	Paths    Paths
 	CacheDir string
 	Target   Target
@@ -369,7 +370,7 @@ func compareWithCurrent(ctx context.Context, rt Runtime, current, next string, o
 		return err
 	}
 	c := rt.Console
-	return closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, old, closure.Source{Path: next}, opts.Render)
+	return closure.Compare(ctx, rt.Nix, c.Stderr, c.ErrStyle, old, closure.Source{Path: next}, opts.Render)
 }
 
 func setProfile(ctx context.Context, rt Runtime, toplevel string) error {

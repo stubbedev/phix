@@ -347,7 +347,8 @@ func TestDiffModes(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "never-built")
 	run := func(mode DiffMode) (string, error) {
 		var out bytes.Buffer
-		rt := Runtime{Console: ui.Console{Stdout: &out, Stderr: &out}, Runner: new(proctest.Runner), Target: Local{}}
+		runner := new(proctest.Runner).On(proctest.Reply{Stdout: nixVersion}, nixcmd.Program, nixcmd.VersionFlag)
+		rt := Runtime{Console: ui.Console{Stdout: &out, Stderr: &out}, Runner: runner, Nix: nixcmd.New(runner), Target: Local{}}
 		err := diffClosures(t.Context(), rt, current, missing, DiffOptions{Mode: mode})
 		return out.String(), err
 	}

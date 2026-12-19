@@ -56,6 +56,9 @@ func TestRunOnTargetHost(t *testing.T) {
 	}
 	var order []string
 	for _, argv := range h.runner.Argvs() {
+		if probesNixVersion(argv) {
+			continue
+		}
 		if argv[0] == sshProgram {
 			order = append(order, "ssh "+argv[len(argv)-1])
 			continue

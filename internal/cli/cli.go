@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/stubbedev/phix/internal/config"
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/rebuild"
 	"github.com/stubbedev/phix/internal/runlock"
@@ -54,6 +55,7 @@ type App struct {
 	cfgErr   error
 	attr     string
 	runner   proc.Runner
+	nix      *nixcmd.Nix
 	paths    func(config.Platform) rebuild.Paths
 }
 
@@ -96,6 +98,7 @@ func New(streams proc.Streams, terminal Terminal) *App {
 		runner:   proc.RunnerFunc(proc.Run),
 		paths:    rebuild.DefaultPaths,
 	}
+	a.nix = nixcmd.New(a.runner)
 	path, err := config.DefaultPath(os.Getenv)
 	if err == nil {
 		a.cfgPath = path
@@ -168,6 +171,7 @@ func (a *App) runtime() (rebuild.Runtime, error) {
 		Config:   cfg,
 		Console:  a.console,
 		Runner:   a.runner,
+		Nix:      a.nix,
 		Paths:    a.paths(cfg.Platform),
 		CacheDir: cacheDir,
 		Target:   rebuild.Local{},
