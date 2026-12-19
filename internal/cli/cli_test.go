@@ -19,6 +19,7 @@ import (
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/rebuild"
 	"github.com/stubbedev/phix/internal/runlock"
+	"github.com/stubbedev/phix/internal/sops"
 	"github.com/stubbedev/phix/internal/ui"
 	"github.com/stubbedev/phix/internal/usage"
 	"github.com/stubbedev/phix/internal/version"
@@ -59,7 +60,7 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	t.Helper()
 	dir := t.TempDir()
 	h := &harness{t: t, dir: dir, flake: filepath.Join(dir, "flake"), home: filepath.Join(dir, "home")}
-	for _, d := range []string{filepath.Join(h.flake, "secrets"), filepath.Join(h.home, ".ssh"), filepath.Join(dir, "elsewhere")} {
+	for _, d := range []string{filepath.Join(h.flake, sops.SecretsDir), filepath.Join(h.home, ".ssh"), filepath.Join(dir, "elsewhere")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +69,7 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(h.flake, ".sops.yaml"), sopsYAML, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(h.flake, sops.ConfigFile), sopsYAML, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "flake-link")
@@ -121,7 +122,7 @@ func (h *harness) mustRun(stdin string, args ...string) string {
 
 func (h *harness) recipients() ([]string, map[string]string) {
 	h.t.Helper()
-	data, err := os.ReadFile(filepath.Join(h.flake, ".sops.yaml"))
+	data, err := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -375,7 +376,7 @@ func TestExternalCollision(t *testing.T) {
 func TestSecretCompletion(t *testing.T) {
 	h := newHarness(t)
 	for _, name := range []string{"github-token", ".hidden"} {
-		if err := os.WriteFile(filepath.Join(h.flake, "secrets", name), nil, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(h.flake, sops.SecretsDir, name), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -434,12 +435,12 @@ func TestTrustAndSecrets(t *testing.T) {
 		t.Fatalf("trust summary misformatted:\n%s", out)
 	}
 
-	snapshot, _ := os.ReadFile(filepath.Join(h.flake, ".sops.yaml"))
+	snapshot, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile))
 	if out := h.mustRun("", "trust", "first", first); !strings.Contains(out, "already present") {
 		t.Fatalf("re-trust not a no-op:\n%s", out)
 	}
-	if now, _ := os.ReadFile(filepath.Join(h.flake, ".sops.yaml")); !bytes.Equal(now, snapshot) {
-		t.Fatal("re-trusting changed .sops.yaml")
+	if now, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile)); !bytes.Equal(now, snapshot) {
+		t.Fatal("re-trusting changed " + sops.ConfigFile)
 	}
 
 	h.mustRun("hunter2\n\n", "secret", "set", "token")
@@ -459,7 +460,7 @@ func TestTrustAndSecrets(t *testing.T) {
 		t.Fatalf("trust did not append %s: %v", second, keys)
 	}
 	t.Setenv("SOPS_AGE_KEY_FILE", secondKey)
-	plain := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", filepath.Join(h.flake, "secrets", "token"))
+	plain := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", filepath.Join(h.flake, sops.SecretsDir, "token"))
 	if plain != "hunter2" {
 		t.Fatalf("secrets/token decrypts to %q for %s", plain, second)
 	}
@@ -467,7 +468,7 @@ func TestTrustAndSecrets(t *testing.T) {
 	if _, _, code := h.run("a\x00b", "secret", "set", "nul"); code != 1 {
 		t.Fatalf("NUL value exited %d, want 1", code)
 	}
-	if _, err := os.Stat(filepath.Join(h.flake, "secrets", "nul")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(h.flake, sops.SecretsDir, "nul")); !os.IsNotExist(err) {
 		t.Fatal("a value with a NUL byte was written")
 	}
 	for _, name := range []string{"../escape", "/etc/escape", ".hidden", "sub/dir", ""} {
@@ -478,14 +479,14 @@ func TestTrustAndSecrets(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(h.flake, "escape")); !os.IsNotExist(err) {
 		t.Fatal("secret set ../escape wrote outside secrets/")
 	}
-	if entries, _ := os.ReadDir(filepath.Join(h.flake, "secrets")); len(entries) != 1 {
+	if entries, _ := os.ReadDir(filepath.Join(h.flake, sops.SecretsDir)); len(entries) != 1 {
 		t.Fatalf("secrets/ holds %v, want only token", entries)
 	}
 
 	if out := h.mustRun("", "secret", "rotate", "token"); !strings.Contains(out, "Re-rolled data key for token") {
 		t.Fatalf("rotate output:\n%s", out)
 	}
-	if plain := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", filepath.Join(h.flake, "secrets", "token")); plain != "hunter2" {
+	if plain := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", filepath.Join(h.flake, sops.SecretsDir, "token")); plain != "hunter2" {
 		t.Fatalf("rotated token decrypts to %q", plain)
 	}
 	if _, _, code := h.run("", "secret", "rotate", "absent"); code != 1 {
@@ -790,7 +791,7 @@ func TestTrustPostQuantumAndSSHRecipients(t *testing.T) {
 		}
 	}
 
-	token := filepath.Join(h.flake, "secrets", "token")
+	token := filepath.Join(h.flake, sops.SecretsDir, "token")
 	t.Setenv("SOPS_AGE_KEY_FILE", pqKey)
 	if plain := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", token); plain != "hunter2" {
 		t.Fatalf("secrets/token decrypts to %q for the post-quantum key", plain)

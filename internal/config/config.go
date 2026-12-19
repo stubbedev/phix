@@ -137,10 +137,6 @@ func (c Config) Installable(attrPath ...string) string {
 	return c.Configurations() + "." + strings.Join(append([]string{c.Attr}, attrPath...), ".")
 }
 
-func (c Config) SopsConfig() string { return filepath.Join(c.Flake, ".sops.yaml") }
-
-func (c Config) SecretsDir() string { return filepath.Join(c.Flake, "secrets") }
-
 func (c Config) SSHPublicKey() string { return c.SSHKey + ".pub" }
 
 var (

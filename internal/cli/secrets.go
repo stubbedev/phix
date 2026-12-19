@@ -62,8 +62,8 @@ func (a *App) whoamiCmd() *cobra.Command {
 func (a *App) trustCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "trust [name] <recipient>",
-		Short: "Add a sops age recipient to .sops.yaml and re-wrap secrets/*",
-		Long: `Add a sops age recipient to .sops.yaml and re-wrap every file under secrets/.
+		Short: "Add a sops age recipient to " + sops.ConfigFile + " and re-wrap " + sops.SecretsDir + "/*",
+		Long: "Add a sops age recipient to " + sops.ConfigFile + " and re-wrap every file under " + sops.SecretsDir + `/.
 
 A recipient is an age key (age1…), a post-quantum age key (age1pq1…, from
 age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
