@@ -78,7 +78,7 @@ func detectTerminal(ctx context.Context) (Terminal, error) {
 		Stdout:   ui.NewStyle(ui.DetectColor(os.Stdout, os.Getenv), icons),
 		Stderr:   ui.NewStyle(ui.DetectColor(os.Stderr, os.Getenv), icons),
 	}
-	if os.Getenv("TERM") == "dumb" || !term.IsTerminal(int(os.Stderr.Fd())) {
+	if os.Getenv(ui.EnvTerm) == ui.TermDumb || !term.IsTerminal(int(os.Stderr.Fd())) {
 		return t, nil
 	}
 	if width, height, err := term.GetSize(int(os.Stderr.Fd())); err == nil {
