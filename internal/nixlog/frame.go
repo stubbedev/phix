@@ -180,13 +180,13 @@ func connectors(st ui.Style, b branch) string {
 }
 
 func (s *State) tree(st ui.Style, now time.Time) []string {
-	roots, children := s.forest()
+	f := s.cachedForest()
 	var rows []string
 	var walk func(path string, b branch)
 	walk = func(path string, b branch) {
 		rows = append(rows, connectors(st, b)+s.drvRow(st, s.drvs[path], now))
-		kids := children[path]
-		if chain := s.waitingChain(kids, children); len(chain) > minCollapsedChain {
+		kids := f.children[path]
+		if chain := s.waitingChain(kids, f.children); len(chain) > minCollapsedChain {
 			rows = append(rows, connectors(st, b.child(false))+st.Paint(more("", len(chain)-1), ui.Gray))
 			kids = chain[len(chain)-1:]
 		}
@@ -194,7 +194,7 @@ func (s *State) tree(st ui.Style, now time.Time) []string {
 			walk(kid, b.child(i == len(kids)-1))
 		}
 	}
-	for _, root := range roots {
+	for _, root := range f.roots {
 		walk(root, branch{})
 	}
 	return append(rows, s.transferRows(st, now)...)
@@ -234,7 +234,20 @@ func (s *State) active() []*Derivation {
 	return out
 }
 
-func (s *State) forest() ([]string, map[string][]string) {
+type forest struct {
+	roots    []string
+	children map[string][]string
+	version  uint64
+}
+
+func (s *State) cachedForest() forest {
+	if s.forest.children == nil || s.forest.version != s.version {
+		s.forest = s.buildForest()
+	}
+	return s.forest
+}
+
+func (s *State) buildForest() forest {
 	depths := make(map[string]int)
 	parents := make(map[string]string)
 	children := make(map[string][]*Derivation)
@@ -268,7 +281,7 @@ func (s *State) forest() ([]string, map[string][]string) {
 	for i, r := range roots {
 		rootPaths[i] = r.Path
 	}
-	return rootPaths, out
+	return forest{roots: rootPaths, children: out, version: s.version}
 }
 
 func (s *State) waitingConsumers(path string) []string {

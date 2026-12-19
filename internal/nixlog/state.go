@@ -267,6 +267,8 @@ type State struct {
 	fetchedBytes     int64
 	expectedDownload int64
 	expectedUnpack   int64
+	version          uint64
+	forest           forest
 	rate             throughput
 	plan             planKind
 	Copies           Progress
@@ -313,6 +315,7 @@ func intern[T string | []byte](interned map[string]string, v T) string {
 }
 
 func (s *State) setStatus(d *Derivation, status Status) {
+	s.version++
 	s.statuses[d.Status]--
 	s.statuses[status]++
 	d.Status = status
