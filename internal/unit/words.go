@@ -27,21 +27,40 @@ func splitWords(s string) ([]string, error) {
 }
 
 func extractWords(s string) ([]word, error) {
-	var (
-		words  []word
-		cur    strings.Builder
-		inWord bool
-		bare   = true
-		quote  byte
-	)
-	flush := func() {
-		if inWord {
-			words = append(words, word{text: cur.String(), bare: bare})
+	var words []word
+	for i := 0; ; {
+		for i < len(s) && isSpace(s[i]) {
+			i++
 		}
-		cur.Reset()
-		inWord, bare = false, true
+		if i == len(s) {
+			return words, nil
+		}
+		start := i
+		for i < len(s) && !isSpace(s[i]) && !isQuoting(s[i]) {
+			i++
+		}
+		if i == len(s) || isSpace(s[i]) {
+			words = append(words, word{text: s[start:i], bare: true})
+			continue
+		}
+		text, end, err := quotedWord(s, start)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", s, err)
+		}
+		words = append(words, word{text: text})
+		i = end
 	}
-	for i := 0; i < len(s); i++ {
+}
+
+func isQuoting(c byte) bool { return c == '\\' || c == '"' || c == '\'' }
+
+func quotedWord(s string, i int) (string, int, error) {
+	var (
+		b     strings.Builder
+		quote byte
+	)
+	b.Grow(len(s) - i)
+	for ; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case quote != 0 && c == quote:
@@ -49,28 +68,24 @@ func extractWords(s string) ([]word, error) {
 		case c == '\\':
 			r, n, err := unescape(s[i+1:])
 			if err != nil {
-				return nil, fmt.Errorf("%q: %w", s, err)
+				return "", 0, err
 			}
-			cur.WriteString(r)
+			b.WriteString(r)
 			i += n
-			inWord, bare = true, false
 		case quote != 0:
-			cur.WriteByte(c)
+			b.WriteByte(c)
 		case c == '"' || c == '\'':
 			quote = c
-			inWord, bare = true, false
 		case isSpace(c):
-			flush()
+			return b.String(), i, nil
 		default:
-			cur.WriteByte(c)
-			inWord = true
+			b.WriteByte(c)
 		}
 	}
 	if quote != 0 {
-		return nil, fmt.Errorf("%q: unterminated %c quote", s, quote)
+		return "", 0, fmt.Errorf("unterminated %c quote", quote)
 	}
-	flush()
-	return words, nil
+	return b.String(), i, nil
 }
 
 func isSpace(c byte) bool {

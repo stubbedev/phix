@@ -76,7 +76,19 @@ type Name struct {
 	instance string
 	template bool
 	kind     Kind
+	full     string
 }
+
+func (n Name) build() Name {
+	if n.instance != "" || n.template {
+		n.full = n.prefix + "@" + n.instance + "." + n.kind.String()
+	} else {
+		n.full = n.prefix + "." + n.kind.String()
+	}
+	return n
+}
+
+func Compare(a, b Name) int { return strings.Compare(a.full, b.full) }
 
 const maxNameLength = 255
 
@@ -98,7 +110,7 @@ func ParseName(s string) (Name, error) {
 			return Name{}, fmt.Errorf("unit name %q: invalid character %q", s, stem[i])
 		}
 	}
-	n := Name{prefix: stem, kind: kind}
+	n := Name{prefix: stem, kind: kind, full: s}
 	at := strings.IndexByte(stem, '@')
 	if at < 0 {
 		return n, nil
@@ -132,12 +144,7 @@ func nameByte(c byte) bool {
 	return strings.IndexByte(":-_.\\@", c) >= 0
 }
 
-func (n Name) String() string {
-	if n.instance != "" || n.template {
-		return n.prefix + "@" + n.instance + "." + n.kind.String()
-	}
-	return n.prefix + "." + n.kind.String()
-}
+func (n Name) String() string { return n.full }
 
 func (n Name) Kind() Kind { return n.kind }
 
@@ -150,14 +157,12 @@ func (n Name) IsTemplate() bool { return n.template }
 func (n Name) IsInstance() bool { return n.instance != "" }
 
 func (n Name) Template() Name {
-	return Name{prefix: n.prefix, template: true, kind: n.kind}
+	return Name{prefix: n.prefix, template: true, kind: n.kind}.build()
 }
 
-func (n Name) Stem() string {
-	return strings.TrimSuffix(n.String(), "."+n.kind.String())
-}
+func (n Name) Stem() string { return n.full[:len(n.full)-len(n.kind.String())-1] }
 
 func (n Name) WithKind(k Kind) Name {
 	n.kind = k
-	return n
+	return n.build()
 }

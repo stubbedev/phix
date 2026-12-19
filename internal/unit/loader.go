@@ -1,7 +1,6 @@
 package unit
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,9 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
-
-	sdunit "github.com/coreos/go-systemd/v22/unit"
 )
 
 const (
@@ -78,22 +76,19 @@ type Set struct {
 type index struct {
 	fragments map[string]string
 	dropins   map[string]map[string]string
-	wants     map[string][]string
-	requires  map[string][]string
+	wants     map[string][]Name
+	requires  map[string][]Name
 }
 
 func scan(dirs []string) (index, error) {
 	idx := index{
 		fragments: map[string]string{},
 		dropins:   map[string]map[string]string{},
-		wants:     map[string][]string{},
-		requires:  map[string][]string{},
+		wants:     map[string][]Name{},
+		requires:  map[string][]Name{},
 	}
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+		entries, err := readDir(dir)
 		if err != nil {
 			return index{}, fmt.Errorf("reading unit directory %s: %w", dir, err)
 		}
@@ -103,64 +98,72 @@ func scan(dirs []string) (index, error) {
 			}
 		}
 	}
+	for _, links := range []map[string][]Name{idx.wants, idx.requires} {
+		for owner, members := range links {
+			slices.SortFunc(members, Compare)
+			links[owner] = slices.Compact(members)
+		}
+	}
 	return idx, nil
+}
+
+func readDir(path string) ([]fs.DirEntry, error) {
+	entries, err := os.ReadDir(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, nil
+	}
+	return entries, err
 }
 
 func (idx index) add(dir, name string) error {
 	path := filepath.Join(dir, name)
-	info, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if owner, ok := strings.CutSuffix(name, wantsSuffix); ok {
+		return members(idx.wants, owner, path)
+	}
+	if owner, ok := strings.CutSuffix(name, requiresSuffix); ok {
+		return members(idx.requires, owner, path)
+	}
+	if strings.HasSuffix(name, dropInSuffix) {
+		return idx.addDropIns(name, path)
+	}
+	if _, seen := idx.fragments[name]; seen {
 		return nil
 	}
+	if _, err := ParseName(name); err == nil {
+		idx.fragments[name] = path
+	}
+	return nil
+}
+
+func (idx index) addDropIns(name, path string) error {
+	confs, err := readDir(path)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", path, err)
+		return fmt.Errorf("reading drop-in directory %s: %w", path, err)
 	}
-	if !info.IsDir() {
-		if _, err := ParseName(name); err == nil {
-			if _, seen := idx.fragments[name]; !seen {
-				idx.fragments[name] = path
-			}
-		}
-		return nil
+	set := idx.dropins[name]
+	if set == nil {
+		set = make(map[string]string, len(confs))
+		idx.dropins[name] = set
 	}
-	switch {
-	case strings.HasSuffix(name, wantsSuffix):
-		return idx.members(idx.wants, strings.TrimSuffix(name, wantsSuffix), path)
-	case strings.HasSuffix(name, requiresSuffix):
-		return idx.members(idx.requires, strings.TrimSuffix(name, requiresSuffix), path)
-	case strings.HasSuffix(name, dropInSuffix):
-		confs, err := os.ReadDir(path)
-		if err != nil {
-			return fmt.Errorf("reading drop-in directory %s: %w", path, err)
-		}
-		set := idx.dropins[name]
-		if set == nil {
-			set = map[string]string{}
-			idx.dropins[name] = set
-		}
-		for _, c := range confs {
-			if strings.HasSuffix(c.Name(), ConfSuffix) {
-				if _, seen := set[c.Name()]; !seen {
-					set[c.Name()] = filepath.Join(path, c.Name())
-				}
-			}
+	for _, c := range confs {
+		if _, seen := set[c.Name()]; !seen && strings.HasSuffix(c.Name(), ConfSuffix) {
+			set[c.Name()] = filepath.Join(path, c.Name())
 		}
 	}
 	return nil
 }
 
-func (idx index) members(dst map[string][]string, owner, path string) error {
-	entries, err := os.ReadDir(path)
+func members(dst map[string][]Name, owner, path string) error {
+	entries, err := readDir(path)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
 	for _, e := range entries {
-		if _, err := ParseName(e.Name()); err != nil {
+		n, err := ParseName(e.Name())
+		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		if !slices.Contains(dst[owner], e.Name()) {
-			dst[owner] = append(dst[owner], e.Name())
-		}
+		dst[owner] = append(dst[owner], n)
 	}
 	return nil
 }
@@ -170,35 +173,28 @@ func Load(host Host, local *time.Location) (*Set, error) {
 	if err != nil {
 		return nil, err
 	}
-	set := &Set{Units: map[Name]*Unit{}, Errors: map[Name]error{}}
-	var queue []Name
-	enqueue := func(s string) error {
-		n, err := ParseName(s)
+	set := &Set{Units: make(map[Name]*Unit, len(idx.fragments)), Errors: map[Name]error{}}
+	queue := make([]Name, 0, len(idx.fragments)+1)
+	for name := range idx.fragments {
+		n, err := ParseName(name)
 		if err != nil {
-			return err
-		}
-		queue = append(queue, n)
-		return nil
-	}
-	seeds := slices.Collect(maps.Keys(idx.fragments))
-	for owner, members := range idx.wants {
-		seeds = append(seeds, owner)
-		seeds = append(seeds, members...)
-	}
-	for owner, members := range idx.requires {
-		seeds = append(seeds, owner)
-		seeds = append(seeds, members...)
-	}
-	seeds = append(seeds, defaultTarget)
-	slices.Sort(seeds)
-	for _, s := range seeds {
-		if err := enqueue(s); err != nil {
 			return nil, err
 		}
+		queue = append(queue, n)
 	}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
+	for _, links := range []map[string][]Name{idx.wants, idx.requires} {
+		for owner, members := range links {
+			n, err := ParseName(owner)
+			if err != nil {
+				return nil, err
+			}
+			queue = append(queue, n)
+			queue = append(queue, members...)
+		}
+	}
+	queue = append(queue, DefaultTarget)
+	for i := 0; i < len(queue); i++ {
+		n := queue[i]
 		if n.IsTemplate() || set.Units[n] != nil || set.Errors[n] != nil {
 			continue
 		}
@@ -253,9 +249,7 @@ func loadOne(idx index, n Name, host Host, local *time.Location) (*Unit, error) 
 		}
 		b.u.DropIns = append(b.u.DropIns, path)
 	}
-	if err := addMembers(b.u, idx); err != nil {
-		return nil, err
-	}
+	addMembers(b.u, idx)
 	if err := b.finish(); err != nil {
 		return nil, fmt.Errorf("%s: %w", b.source(), err)
 	}
@@ -293,18 +287,12 @@ func (b *builder) read(path string, digest hash.Hash) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
-	digest.Write([]byte(filepath.Base(path) + "\x00"))
+	digest.Write([]byte(filepath.Base(path)))
+	digest.Write([]byte{0})
 	digest.Write(data)
 	digest.Write([]byte{0})
-	opts, err := sdunit.DeserializeOptions(bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("parsing %s: %w", path, err)
-	}
-	for _, o := range opts {
-		value := strings.TrimSpace(strings.ReplaceAll(o.Value, "\\\n", " "))
-		if err := b.apply(Section(o.Section), o.Name, value); err != nil {
-			return fmt.Errorf("%s: [%s] %s: %w", path, o.Section, o.Name, err)
-		}
+	if err := parseUnitFile(string(data), b.apply); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
 }
@@ -326,20 +314,15 @@ func dropInPaths(idx index, n Name) []string {
 	return out
 }
 
-func addMembers(u *Unit, idx index) error {
+func addMembers(u *Unit, idx index) {
 	for _, link := range []struct {
-		members []string
+		members []Name
 		dst     *[]Name
 	}{{idx.wants[u.Name.String()], &u.Deps.Wants}, {idx.requires[u.Name.String()], &u.Deps.Requires}} {
 		for _, m := range link.members {
-			n, err := ParseName(m)
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(*link.dst, n) {
-				*link.dst = append(*link.dst, n)
+			if !slices.Contains(*link.dst, m) {
+				*link.dst = append(*link.dst, m)
 			}
 		}
 	}
-	return nil
 }
