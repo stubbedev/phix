@@ -60,7 +60,7 @@ func planSync(old, next *unit.Set, active func(unit.Name) bool) []Change {
 }
 
 func (m *Manager) sync(done func(changes []Change, failures []string, err error)) {
-	next, err := unit.Load(m.layout.Host, m.local)
+	next, err := unit.Load(m.layout.Host, m.fx.local)
 	if err != nil {
 		done(nil, nil, err)
 		return

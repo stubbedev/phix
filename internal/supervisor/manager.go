@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +14,8 @@ import (
 
 	"github.com/stubbedev/phix/internal/unit"
 )
+
+const eventQueue = 64
 
 type job struct {
 	kind      Job
@@ -48,9 +49,9 @@ type state struct {
 	activeEnter   time.Time
 	inactiveEnter time.Time
 	env           unit.Env
-	phase         *time.Timer
+	phase         timer
 	phaseGen      uint64
-	restart       *time.Timer
+	restart       timer
 	timer         *timerRun
 	listeners     []listener
 	watch         *socketWatch
@@ -115,13 +116,11 @@ func sortedNames[V any](m map[unit.Name]V) []unit.Name {
 
 type Manager struct {
 	layout    Layout
-	journal   *Journal
+	journal   *journal
 	program   Program
 	inherited []string
-	local     *time.Location
-	now       func() time.Time
+	fx        effects
 	started   time.Time
-	random    func(time.Duration) time.Duration
 
 	events chan func()
 	done   chan struct{}
@@ -139,26 +138,18 @@ type Program struct {
 	ExecPath   []string
 }
 
-func newManager(layout Layout, program Program, inherited []string) *Manager {
-	now := time.Now
+func newManager(layout Layout, program Program, inherited []string, fx effects) *Manager {
 	return &Manager{
 		layout:    layout,
-		journal:   NewJournal(layout.LogDir(), now),
+		journal:   newJournal(layout.LogDir(), fx.clock.Now),
 		program:   program,
 		inherited: inherited,
-		local:     time.Local,
-		now:       now,
-		started:   now(),
-		random: func(limit time.Duration) time.Duration {
-			if limit <= 0 {
-				return 0
-			}
-			return rand.N(limit) //nolint:gosec
-		},
-		events: make(chan func(), 64),
-		done:   make(chan struct{}),
-		states: map[unit.Name]*state{},
-		jobs:   map[unit.Name]*job{},
+		fx:        fx,
+		started:   fx.clock.Now(),
+		events:    make(chan func(), eventQueue),
+		done:      make(chan struct{}),
+		states:    map[unit.Name]*state{},
+		jobs:      map[unit.Name]*job{},
 	}
 }
 
@@ -210,13 +201,13 @@ func reportErr(err error) {
 
 func (m *Manager) setState(st *state, active ActiveState, sub SubState) {
 	if st.active != active {
-		st.since = m.now()
+		st.since = m.fx.clock.Now()
 	}
 	st.active, st.sub = active, sub
 }
 
 func (m *Manager) loadUnits() error {
-	set, err := unit.Load(m.layout.Host, m.local)
+	set, err := unit.Load(m.layout.Host, m.fx.local)
 	if err != nil {
 		return err
 	}
@@ -238,7 +229,7 @@ func (m *Manager) adopt(set *unit.Set) {
 		st, ok := m.states[n]
 		switch {
 		case !ok:
-			m.states[n] = &state{u: u, active: StateInactive, sub: SubDead, since: m.now()}
+			m.states[n] = &state{u: u, active: StateInactive, sub: SubDead, since: m.fx.clock.Now()}
 		case st.running() && st.u.Digest != u.Digest:
 			st.next, st.removed = u, false
 		default:
@@ -388,33 +379,34 @@ func (m *Manager) jobReady(n unit.Name, j *job) bool {
 }
 
 func (m *Manager) dispatch() {
-	for {
-		progressed := false
-		for _, n := range sortedNames(m.jobs) {
-			j := m.jobs[n]
-			if j == nil || j.running || !m.jobReady(n, j) {
-				continue
+	for len(m.jobs) > 0 {
+		if m.runReadyJobs() {
+			continue
+		}
+		for _, j := range m.jobs {
+			if j.running {
+				return
 			}
-			j.running, progressed = true, true
-			m.runJob(n, j)
 		}
-		if !progressed {
-			break
+		names := sortedNames(m.jobs)
+		m.slog("ordering cycle between the jobs of %s; running %s first", joinNames(names), names[0])
+		j := m.jobs[names[0]]
+		j.running = true
+		m.runJob(names[0], j)
+	}
+}
+
+func (m *Manager) runReadyJobs() bool {
+	progressed := false
+	for _, n := range sortedNames(m.jobs) {
+		j := m.jobs[n]
+		if j == nil || j.running || !m.jobReady(n, j) {
+			continue
 		}
+		j.running, progressed = true, true
+		m.runJob(n, j)
 	}
-	if len(m.jobs) == 0 {
-		return
-	}
-	for _, j := range m.jobs {
-		if j.running {
-			return
-		}
-	}
-	names := sortedNames(m.jobs)
-	m.slog("ordering cycle between the jobs of %s; running %s first", joinNames(names), names[0])
-	j := m.jobs[names[0]]
-	j.running = true
-	m.runJob(names[0], j)
+	return progressed
 }
 
 func joinNames(names []unit.Name) string {
@@ -522,7 +514,7 @@ func (m *Manager) arm(st *state, d time.Duration, f func()) {
 	}
 	st.phaseGen++
 	gen := st.phaseGen
-	st.phase = time.AfterFunc(d, func() {
+	st.phase = m.fx.clock.AfterFunc(d, func() {
 		m.post(func() {
 			if st.phaseGen == gen && st.phase != nil {
 				st.phase = nil
@@ -603,7 +595,7 @@ func (m *Manager) unitMap() map[unit.Name]*unit.Unit {
 
 func (m *Manager) withinStartLimit(st *state) bool {
 	lim := st.u.StartLimit
-	now := m.now()
+	now := m.fx.clock.Now()
 	if lim.Interval <= 0 || lim.Burst <= 0 {
 		return true
 	}
@@ -648,7 +640,7 @@ func (m *Manager) beginStop(st *state) {
 }
 
 func (m *Manager) unitActivated(st *state) {
-	st.activeEnter = m.now()
+	st.activeEnter = m.fx.clock.Now()
 	for _, t := range m.graph.triggeredBy[st.name()] {
 		if ts := m.states[t]; ts != nil {
 			m.retrigger(ts)
@@ -657,7 +649,7 @@ func (m *Manager) unitActivated(st *state) {
 }
 
 func (m *Manager) unitDeactivated(st *state) {
-	st.inactiveEnter = m.now()
+	st.inactiveEnter = m.fx.clock.Now()
 	for _, t := range m.graph.triggeredBy[st.name()] {
 		if ts := m.states[t]; ts != nil {
 			m.retrigger(ts)

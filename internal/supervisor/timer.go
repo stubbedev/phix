@@ -21,7 +21,7 @@ type timerRun struct {
 	persisted     time.Time
 	randomization time.Duration
 	next          time.Time
-	wake          *time.Timer
+	wake          timer
 	gen           uint64
 }
 
@@ -61,12 +61,12 @@ func (m *Manager) randomization(st *state) time.Duration {
 	if t.FixedRandomDelay {
 		return fixedDelay(st.name().String(), t.RandomizedDelay, m.layout.Host.Hostname, m.layout.Host.UID)
 	}
-	return m.random(t.RandomizedDelay)
+	return m.fx.random(t.RandomizedDelay)
 }
 
 func (m *Manager) startTimer(st *state) {
 	st.timer = &timerRun{
-		activated:     m.now(),
+		activated:     m.fx.clock.Now(),
 		persisted:     m.readStamp(st),
 		randomization: m.randomization(st),
 	}
@@ -120,10 +120,10 @@ func (m *Manager) schedule(st *state) {
 	}
 	run.next = next
 	m.setState(st, StateActive, SubWaiting)
-	delay := min(max(next.Sub(m.now()), 0), maxTimerSleep)
+	delay := min(max(next.Sub(m.fx.clock.Now()), 0), maxTimerSleep)
 	run.gen++
 	gen := run.gen
-	run.wake = time.AfterFunc(delay, func() {
+	run.wake = m.fx.clock.AfterFunc(delay, func() {
 		m.post(func() {
 			if st.timer == run && run.gen == gen {
 				m.timerWake(st)
@@ -134,7 +134,7 @@ func (m *Manager) schedule(st *state) {
 
 func (m *Manager) timerWake(st *state) {
 	run := st.timer
-	now := m.now()
+	now := m.fx.clock.Now()
 	if now.Before(run.next) {
 		m.schedule(st)
 		return

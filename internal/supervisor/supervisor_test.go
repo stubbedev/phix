@@ -615,9 +615,6 @@ func TestSecondSupervisorReportsRunning(t *testing.T) {
 }
 
 func TestPlanSync(t *testing.T) {
-	mk := func(digest string, method unit.SwitchMethod) *unit.Unit {
-		return &unit.Unit{Digest: digest, SwitchMethod: method}
-	}
 	n := func(s string) unit.Name {
 		v, err := unit.ParseName(s)
 		if err != nil {
@@ -625,41 +622,48 @@ func TestPlanSync(t *testing.T) {
 		}
 		return v
 	}
-	def := func(wants ...string) *unit.Unit {
-		u := &unit.Unit{Name: n("default.target"), Digest: "d"}
-		for _, w := range wants {
-			u.Deps.Wants = append(u.Deps.Wants, n(w))
+	type version struct {
+		digest string
+		method unit.SwitchMethod
+	}
+	set := func(wanted []string, units map[string]version) *unit.Set {
+		s := &unit.Set{Units: map[unit.Name]*unit.Unit{}, Errors: map[unit.Name]error{}}
+		def := &unit.Unit{Name: unit.DefaultTarget, Digest: "d"}
+		for _, w := range wanted {
+			def.Deps.Wants = append(def.Deps.Wants, n(w))
 		}
-		return u
+		s.Units[unit.DefaultTarget] = def
+		for name, v := range units {
+			s.Units[n(name)] = &unit.Unit{Name: n(name), Digest: v.digest, SwitchMethod: v.method}
+		}
+		return s
 	}
-	old := &unit.Set{Units: map[unit.Name]*unit.Unit{
-		n("default.target"): def("a.service", "b.service", "r.service"),
-		n("a.service"):      mk("1", unit.SwitchRestart),
-		n("b.service"):      mk("1", unit.SwitchReload),
-		n("r.service"):      mk("1", unit.SwitchRestart),
-		n("idle.service"):   mk("1", unit.SwitchRestart),
-		n("failed.service"): mk("1", unit.SwitchRestart),
-	}, Errors: map[unit.Name]error{}}
-	next := &unit.Set{Units: map[unit.Name]*unit.Unit{
-		n("default.target"): def("a.service", "b.service", "idle.service", "failed.service", "new.service"),
-		n("a.service"):      mk("2", unit.SwitchRestart),
-		n("b.service"):      mk("2", unit.SwitchReload),
-		n("idle.service"):   mk("1", unit.SwitchRestart),
-		n("failed.service"): mk("2", unit.SwitchRestart),
-		n("new.service"):    mk("1", unit.SwitchRestart),
-	}, Errors: map[unit.Name]error{}}
-	active := map[string]bool{"default.target": true, "a.service": true, "b.service": true, "r.service": true}
-	got := planSync(old, next, func(x unit.Name) bool { return active[x.String()] })
-	want := []Change{
-		{ActionRestart, "a.service"},
-		{ActionReload, "b.service"},
-		{ActionStart, "failed.service"},
-		{ActionStart, "idle.service"},
-		{ActionStart, "new.service"},
-		{ActionStop, "r.service"},
+	const svc = "x.service"
+	cases := []struct {
+		name      string
+		old, next *unit.Set
+		running   bool
+		want      []Change
+	}{
+		{"unchanged and running", set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), true, nil},
+		{"changed and running restarts", set(nil, map[string]version{svc: {"1", unit.SwitchRestart}}), set(nil, map[string]version{svc: {"2", unit.SwitchRestart}}), true, []Change{{ActionRestart, svc}}},
+		{"stop-start restarts", set(nil, map[string]version{svc: {"1", unit.SwitchStopStart}}), set(nil, map[string]version{svc: {"2", unit.SwitchStopStart}}), true, []Change{{ActionRestart, svc}}},
+		{"reload method reloads", set(nil, map[string]version{svc: {"1", unit.SwitchReload}}), set(nil, map[string]version{svc: {"2", unit.SwitchReload}}), true, []Change{{ActionReload, svc}}},
+		{"keep-old leaves it", set(nil, map[string]version{svc: {"1", unit.SwitchKeepOld}}), set(nil, map[string]version{svc: {"2", unit.SwitchKeepOld}}), true, nil},
+		{"the new method decides", set(nil, map[string]version{svc: {"1", unit.SwitchKeepOld}}), set(nil, map[string]version{svc: {"2", unit.SwitchReload}}), true, []Change{{ActionReload, svc}}},
+		{"removed and running stops", set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), set(nil, nil), true, []Change{{ActionStop, svc}}},
+		{"removed and stopped", set(nil, map[string]version{svc: {"1", unit.SwitchRestart}}), set(nil, nil), false, nil},
+		{"new and wanted starts", set(nil, nil), set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), false, []Change{{ActionStart, svc}}},
+		{"new and not wanted", set(nil, nil), set(nil, map[string]version{svc: {"1", unit.SwitchRestart}}), false, nil},
+		{"newly wanted starts", set(nil, map[string]version{svc: {"1", unit.SwitchRestart}}), set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), false, []Change{{ActionStart, svc}}},
+		{"wanted, stopped and changed starts", set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), set([]string{svc}, map[string]version{svc: {"2", unit.SwitchRestart}}), false, []Change{{ActionStart, svc}}},
+		{"wanted, stopped and unchanged stays stopped", set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), set([]string{svc}, map[string]version{svc: {"1", unit.SwitchRestart}}), false, nil},
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("planSync = %+v\nwant %+v", got, want)
+	for _, c := range cases {
+		got := planSync(c.old, c.next, func(x unit.Name) bool { return c.running && x.String() == svc })
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: planSync = %+v, want %+v", c.name, got, c.want)
+		}
 	}
 }
 

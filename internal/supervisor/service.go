@@ -47,7 +47,7 @@ func (m *Manager) serviceEnv(st *state) (unit.Env, error) {
 	for _, name := range s.UnsetEnvironment {
 		delete(env, name)
 	}
-	env[envInvocationID] = strconv.FormatInt(m.now().UnixNano(), 16)
+	env[envInvocationID] = strconv.FormatInt(m.fx.clock.Now().UnixNano(), 16)
 	return env, nil
 }
 
@@ -195,7 +195,7 @@ func (m *Manager) becomeActive(st *state) {
 	m.disarm(st)
 	if s.Type == unit.Oneshot && !s.RemainAfterExit {
 		m.ulog(st, "Finished")
-		st.activeEnter = m.now()
+		st.activeEnter = m.fx.clock.Now()
 		m.teardown(st, false, func() {
 			m.finalize(st, ResultSuccess)
 			m.finishJob(st.name(), nil)
@@ -258,7 +258,7 @@ func (m *Manager) scheduleRestart(st *state, result Result) {
 	m.closeNotifier(st)
 	m.setState(st, StateActivating, SubAutoRestart)
 	m.ulog(st, "Scheduled restart in %s (result: %s)", s.RestartDelay, result)
-	st.restart = time.AfterFunc(s.RestartDelay, func() {
+	st.restart = m.fx.clock.AfterFunc(s.RestartDelay, func() {
 		m.post(func() {
 			if st.restart == nil || st.sub != SubAutoRestart {
 				return
@@ -457,7 +457,7 @@ func (m *Manager) checkGone(st *state) {
 		return
 	}
 	st.goneProbe = true
-	time.AfterFunc(goneProbeInterval, func() {
+	m.fx.clock.AfterFunc(goneProbeInterval, func() {
 		m.post(func() {
 			st.goneProbe = false
 			m.checkGone(st)

@@ -65,7 +65,7 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 		return errors.Join(err, listener.Close())
 	}
 
-	m := newManager(layout, program, inherited)
+	m := newManager(layout, program, inherited, systemEffects())
 	if err := m.loadUnits(); err != nil {
 		ready(err)
 		return errors.Join(err, listener.Close())
