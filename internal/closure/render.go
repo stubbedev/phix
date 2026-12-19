@@ -89,21 +89,30 @@ func renderPackage(w *bufio.Writer, st ui.Style, p PackageDiff, nameWidth int) {
 	if p.Selection == Unselected || p.Selection == NewlyUnselected {
 		name = st.Paint(name, ui.Faint)
 	}
-	fmt.Fprintf(w, "[%s%s] %s", statusChar(st, p.Status), selectionChar(st, p.Selection), name)
+	w.WriteByte('[')
+	w.WriteString(statusChar(st, p.Status))
+	w.WriteString(selectionChar(st, p.Selection))
+	w.WriteString("] ")
+	w.WriteString(name)
 	oldText, newText := versionTexts(st, p)
-	arrow := ""
+	size := sizeDelta(st, p.SizeDelta)
+	if oldText == "" && newText == "" && size == "" {
+		w.WriteByte('\n')
+		return
+	}
+	for range nameWidth - len(p.Name) {
+		w.WriteByte(' ')
+	}
+	w.WriteString(oldText)
 	if oldText != "" && newText != "" {
-		arrow = " -> "
+		w.WriteString(" -> ")
 	}
-	var details []string
-	if versions := oldText + arrow + newText; versions != "" {
-		details = append(details, versions)
-	}
-	if size := sizeDelta(st, p.SizeDelta); size != "" {
-		details = append(details, size)
-	}
-	if len(details) > 0 {
-		w.WriteString(strings.Repeat(" ", nameWidth-len(p.Name)) + strings.Join(details, ", "))
+	w.WriteString(newText)
+	if size != "" {
+		if oldText != "" || newText != "" {
+			w.WriteString(", ")
+		}
+		w.WriteString(size)
 	}
 	w.WriteByte('\n')
 }
@@ -144,21 +153,20 @@ func sizeDelta(st ui.Style, delta int64) string {
 	return st.Paint(ui.Bytes(delta), ui.Magenta)
 }
 
-type versionWriter []*strings.Builder
+type versionWriter struct {
+	text  strings.Builder
+	parts int
+}
 
 func (v *versionWriter) next() *strings.Builder {
-	b := new(strings.Builder)
-	*v = append(*v, b)
-	return b
+	if v.parts > 0 {
+		v.text.WriteString(", ")
+	}
+	v.parts++
+	return &v.text
 }
 
-func (v versionWriter) String() string {
-	parts := make([]string, len(v))
-	for i, b := range v {
-		parts[i] = b.String()
-	}
-	return strings.Join(parts, ", ")
-}
+func (v *versionWriter) String() string { return v.text.String() }
 
 func versionTexts(st ui.Style, p PackageDiff) (string, string) {
 	var oldW, newW versionWriter

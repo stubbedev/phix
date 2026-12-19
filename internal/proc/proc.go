@@ -99,6 +99,27 @@ func Output(ctx context.Context, r Runner, c Cmd) ([]byte, error) {
 	return out.Bytes(), err
 }
 
+func Stream(ctx context.Context, r Runner, c Cmd, consume func(io.Reader) error) error {
+	stdout, w := io.Pipe()
+	c.Stdout = w
+	ran := make(chan error, 1)
+	go func() {
+		err := r.Run(ctx, c)
+		w.CloseWithError(err)
+		ran <- err
+	}()
+	consumeErr := consume(stdout)
+	if consumeErr == nil {
+		_, consumeErr = io.Copy(io.Discard, stdout)
+	}
+	stdout.CloseWithError(consumeErr)
+	runErr := <-ran
+	if consumeErr != nil && (runErr == nil || !errors.Is(consumeErr, runErr)) {
+		return consumeErr
+	}
+	return runErr
+}
+
 func Quiet(r Runner) Runner {
 	return RunnerFunc(func(ctx context.Context, c Cmd) error {
 		var stderr bytes.Buffer

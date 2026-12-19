@@ -1,8 +1,10 @@
 package closure
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -16,43 +18,48 @@ import (
 	"github.com/stubbedev/phix/internal/ui"
 )
 
-const systemPathSuffix = "-system-path"
+const (
+	systemPathSuffix = "-system-path"
+	narSizeField     = "narSize"
+	referencesField  = "references"
+)
 
 type Closure struct {
 	Sizes    map[string]int64
 	Selected map[string]bool
 }
 
-type pathInfo struct {
-	NarSize     int64    `json:"narSize"`
-	ClosureSize int64    `json:"closureSize"`
-	References  []string `json:"references"`
-}
-
-func pathInfoJSON(ctx context.Context, r proc.Runner, flags []string, paths ...string) ([]byte, error) {
+func queryPathInfo(ctx context.Context, r proc.Runner, flags []string, paths []string, decode func(io.Reader) error) error {
 	argv := append(nixcmd.Argv("path-info", "--json"), flags...)
-	return proc.Output(ctx, proc.Quiet(r), proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")})
+	cmd := proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")}
+	return proc.Stream(ctx, proc.Quiet(r), cmd, decode)
 }
 
 func Load(ctx context.Context, r proc.Runner, root string) (Closure, error) {
-	out, err := pathInfoJSON(ctx, r, []string{"--recursive"}, root)
+	var c Closure
+	err := queryPathInfo(ctx, r, []string{"--recursive"}, []string{root}, func(in io.Reader) error {
+		var err error
+		c, err = decodeClosure(in)
+		return err
+	})
 	if err != nil {
 		return Closure{}, fmt.Errorf("querying the closure of %s: %w", root, err)
 	}
-	return Parse(root, out)
+	return c, nil
 }
 
 func ClosureSizes(ctx context.Context, r proc.Runner, paths []string) (map[string]int64, error) {
 	if len(paths) == 0 {
 		return map[string]int64{}, nil
 	}
-	out, err := pathInfoJSON(ctx, r, []string{"--closure-size"}, paths...)
+	var infos map[string]struct {
+		ClosureSize int64 `json:"closureSize"`
+	}
+	err := queryPathInfo(ctx, r, []string{"--closure-size"}, paths, func(in io.Reader) error {
+		return jsonv2.UnmarshalRead(in, &infos)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("querying closure sizes: %w", err)
-	}
-	var infos map[string]pathInfo
-	if err := json.Unmarshal(out, &infos); err != nil {
-		return nil, fmt.Errorf("decoding closure sizes: %w", err)
 	}
 	sizes := make(map[string]int64, len(paths))
 	for _, p := range paths {
@@ -84,49 +91,178 @@ func Compare(ctx context.Context, r proc.Runner, w io.Writer, st ui.Style, oldPa
 	return Render(w, st, Diff(closures[0], closures[1]), opts)
 }
 
-func Parse(root string, pathInfoJSON []byte) (Closure, error) {
-	var infos map[string]pathInfo
-	if err := json.Unmarshal(pathInfoJSON, &infos); err != nil {
-		return Closure{}, fmt.Errorf("decoding the closure of %s: %w", root, err)
+type pathID int
+
+type closureDecoder struct {
+	dec         *jsontext.Decoder
+	ids         map[string]pathID
+	paths       []string
+	sizes       []int64
+	seen        []bool
+	referenced  []bool
+	systemPaths map[pathID][]pathID
+	packages    map[pathID][]pathID
+	scratch     []byte
+}
+
+func decodeClosure(in io.Reader) (Closure, error) {
+	d := closureDecoder{
+		dec:         jsontext.NewDecoder(in),
+		ids:         make(map[string]pathID),
+		systemPaths: make(map[pathID][]pathID),
+		packages:    make(map[pathID][]pathID),
 	}
-	c := Closure{Sizes: make(map[string]int64, len(infos)), Selected: make(map[string]bool)}
-	referenced := make(map[string]bool, len(infos))
-	for path, info := range infos {
-		if !storepath.Valid(path) {
-			return Closure{}, fmt.Errorf("decoding the closure of %s: %q is not a store path", root, path)
+	if err := d.decode(); err != nil {
+		return Closure{}, err
+	}
+	return d.closure()
+}
+
+func (d *closureDecoder) decode() error {
+	if err := d.expect(jsontext.BeginObject.Kind()); err != nil {
+		return err
+	}
+	for d.dec.PeekKind() != jsontext.EndObject.Kind() {
+		path, err := d.storePath()
+		if err != nil {
+			return err
 		}
-		c.Sizes[path] = info.NarSize
-		for _, ref := range info.References {
-			if ref != path {
-				referenced[ref] = true
+		d.seen[path] = true
+		if err := d.info(path); err != nil {
+			return fmt.Errorf("%s: %w", d.paths[path], err)
+		}
+	}
+	if err := d.expect(jsontext.EndObject.Kind()); err != nil {
+		return err
+	}
+	if _, err := d.dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("trailing data after the path info object: %w", err)
+	}
+	return nil
+}
+
+func (d *closureDecoder) expect(kind jsontext.Kind) error {
+	tok, err := d.dec.ReadToken()
+	if err != nil {
+		return err
+	}
+	if tok.Kind() != kind {
+		return fmt.Errorf("found %v at offset %d, want %v", tok.Kind(), d.dec.InputOffset(), kind)
+	}
+	return nil
+}
+
+func (d *closureDecoder) info(path pathID) error {
+	if err := d.expect(jsontext.BeginObject.Kind()); err != nil {
+		return err
+	}
+	for d.dec.PeekKind() != jsontext.EndObject.Kind() {
+		name, err := d.dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		switch string(name) {
+		case `"` + narSizeField + `"`:
+			tok, err := d.dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			if tok.Kind() != '0' {
+				return fmt.Errorf("%s is %v, want a number", narSizeField, tok.Kind())
+			}
+			if d.sizes[path], err = tok.Int(); err != nil {
+				return fmt.Errorf("%s: %w", narSizeField, err)
+			}
+		case `"` + referencesField + `"`:
+			if err := d.references(path); err != nil {
+				return fmt.Errorf("%s: %w", referencesField, err)
+			}
+		default:
+			if err := d.dec.SkipValue(); err != nil {
+				return err
 			}
 		}
 	}
-	top, err := closureRoot(infos, referenced)
-	if err != nil {
-		return Closure{}, fmt.Errorf("decoding the closure of %s: %w", root, err)
-	}
-	for _, ref := range infos[top].References {
-		if !strings.HasSuffix(ref, systemPathSuffix) {
-			continue
-		}
-		for _, pkg := range infos[ref].References {
-			c.Selected[storepath.Package(pkg)] = true
-		}
-	}
-	return c, nil
+	return d.expect(jsontext.EndObject.Kind())
 }
 
-func closureRoot(infos map[string]pathInfo, referenced map[string]bool) (string, error) {
+func (d *closureDecoder) references(path pathID) error {
+	if err := d.expect(jsontext.BeginArray.Kind()); err != nil {
+		return err
+	}
+	pkg := strings.HasSuffix(d.paths[path], systemPathSuffix)
+	for d.dec.PeekKind() != jsontext.EndArray.Kind() {
+		ref, err := d.storePath()
+		if err != nil {
+			return err
+		}
+		if ref == path {
+			continue
+		}
+		d.referenced[ref] = true
+		if strings.HasSuffix(d.paths[ref], systemPathSuffix) {
+			d.systemPaths[path] = append(d.systemPaths[path], ref)
+		}
+		if pkg {
+			d.packages[path] = append(d.packages[path], ref)
+		}
+	}
+	return d.expect(jsontext.EndArray.Kind())
+}
+
+func (d *closureDecoder) storePath() (pathID, error) {
+	v, err := d.dec.ReadValue()
+	if err != nil {
+		return 0, err
+	}
+	if v.Kind() != '"' {
+		return 0, fmt.Errorf("found %v, want a store path string", v.Kind())
+	}
+	raw := []byte(v[1 : len(v)-1])
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		if d.scratch, err = jsontext.AppendUnquote(d.scratch[:0], v); err != nil {
+			return 0, err
+		}
+		raw = d.scratch
+	}
+	if id, ok := d.ids[string(raw)]; ok {
+		return id, nil
+	}
+	path := string(raw)
+	if !storepath.Valid(path) {
+		return 0, fmt.Errorf("%q is not a store path", path)
+	}
+	id := pathID(len(d.paths))
+	d.ids[path] = id
+	d.paths = append(d.paths, path)
+	d.sizes = append(d.sizes, 0)
+	d.seen = append(d.seen, false)
+	d.referenced = append(d.referenced, false)
+	return id, nil
+}
+
+func (d *closureDecoder) closure() (Closure, error) {
 	var roots []string
-	for path := range infos {
-		if !referenced[path] {
+	root := pathID(-1)
+	c := Closure{Sizes: make(map[string]int64, len(d.paths)), Selected: make(map[string]bool)}
+	for id, path := range d.paths {
+		if !d.seen[id] {
+			return Closure{}, fmt.Errorf("%s is referenced but not listed", path)
+		}
+		c.Sizes[path] = d.sizes[id]
+		if !d.referenced[id] {
+			root = pathID(id)
 			roots = append(roots, path)
 		}
 	}
 	if len(roots) != 1 {
 		slices.Sort(roots)
-		return "", fmt.Errorf("found %d paths no other path refers to (%s), want exactly the root", len(roots), strings.Join(roots, ", "))
+		return Closure{}, fmt.Errorf("found %d paths no other path refers to (%s), want exactly the root", len(roots), strings.Join(roots, ", "))
 	}
-	return roots[0], nil
+	for _, systemPath := range d.systemPaths[root] {
+		for _, pkg := range d.packages[systemPath] {
+			c.Selected[storepath.Package(d.paths[pkg])] = true
+		}
+	}
+	return c, nil
 }

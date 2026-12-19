@@ -18,6 +18,11 @@ func storePath(entry string) string {
 	return storepath.Dir + strings.Repeat(hash, 32) + "-" + name
 }
 
+type pathInfo struct {
+	NarSize    int64    `json:"narSize"`
+	References []string `json:"references,omitempty"`
+}
+
 func closureJSON(t *testing.T, top string, sizes map[string]int64, systemPackages ...string) []byte {
 	t.Helper()
 	infos := map[string]pathInfo{}
@@ -43,7 +48,7 @@ func closureJSON(t *testing.T, top string, sizes map[string]int64, systemPackage
 
 func mustParse(t *testing.T, top string, sizes map[string]int64, systemPackages ...string) Closure {
 	t.Helper()
-	c, err := Parse(storePath(top), closureJSON(t, top, sizes, systemPackages...))
+	c, err := decodeClosure(bytes.NewReader(closureJSON(t, top, sizes, systemPackages...)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,20 +92,35 @@ func TestRenderWithoutPackageChanges(t *testing.T) {
 	}
 }
 
-func TestParseRejectsForeignPaths(t *testing.T) {
-	twoRoots := `{"` + storePath("a") + `":{"narSize":1},"` + storePath("b") + `":{"narSize":1}}`
-	if _, err := Parse("x", []byte(twoRoots)); err == nil || !strings.Contains(err.Error(), "found 2 paths") {
-		t.Fatalf("Parse of a closure with two roots = %v", err)
+func TestDecodeClosure(t *testing.T) {
+	a, b, c := storePath("a"), storePath("b"), storePath("c-system-path")
+	cases := []struct {
+		name string
+		json string
+		want string
+	}{
+		{"two roots", `{"` + a + `":{"narSize":1},"` + b + `":{"narSize":1}}`, "found 2 paths"},
+		{"no root", `{"` + a + `":{"references":["` + b + `"]},"` + b + `":{"references":["` + a + `"]}}`, "found 0 paths"},
+		{"foreign path", `{"/tmp/x":{"narSize":1}}`, "is not a store path"},
+		{"unlisted reference", `{"` + a + `":{"references":["` + b + `"]}}`, "referenced but not listed"},
+		{"listed twice", `{"` + a + `":{},"` + a + `":{}}`, "duplicate object member"},
+		{"size is not a number", `{"` + a + `":{"narSize":"1"}}`, "want a number"},
+		{"malformed", `[`, "want {"},
+		{"truncated", `{"` + a + `":{"narSize":1}`, "EOF"},
+		{"trailing data", `{"` + a + `":{}} {}`, "trailing data"},
 	}
-	cycle := `{"` + storePath("a") + `":{"references":["` + storePath("b") + `"]},"` + storePath("b") + `":{"references":["` + storePath("a") + `"]}}`
-	if _, err := Parse("x", []byte(cycle)); err == nil || !strings.Contains(err.Error(), "found 0 paths") {
-		t.Fatalf("Parse of a closure without a root = %v", err)
+	for _, tc := range cases {
+		if _, err := decodeClosure(strings.NewReader(tc.json)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
 	}
-	if _, err := Parse("/tmp/x", []byte(`{"/tmp/x":{"narSize":1}}`)); err == nil {
-		t.Fatal("Parse accepted a non-store path")
+	escaped := `{"` + strings.Replace(a, "-", `\u002d`, 1) + `":{"narSize":7,"deriver":null,"references":["` + c + `"]},"` + c + `":{"references":["` + b + `"]},"` + b + `":{"narSize":2,"signatures":["x"]}}`
+	got, err := decodeClosure(strings.NewReader(escaped))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := Parse(storePath("x"), []byte(`[`)); err == nil {
-		t.Fatal("Parse accepted malformed JSON")
+	if got.Sizes[a] != 7 || got.Sizes[b] != 2 || len(got.Sizes) != 3 || !got.Selected["b"] || len(got.Selected) != 1 {
+		t.Fatalf("closure = %+v", got)
 	}
 }
 

@@ -2,7 +2,6 @@ package closure
 
 import (
 	"cmp"
-	"maps"
 	"slices"
 
 	"github.com/stubbedev/phix/internal/storepath"
@@ -118,22 +117,44 @@ func (r Report) Hidden(full bool) int {
 }
 
 type packageVersions struct {
-	old     map[versionKey]int
-	new     map[versionKey]int
+	name    string
+	old     []amount
+	new     []amount
 	oldSize int64
 	newSize int64
 }
 
+func countVersion(amounts []amount, key versionKey) []amount {
+	for i := range amounts {
+		if amounts[i].key == key {
+			amounts[i].count++
+			return amounts
+		}
+	}
+	return append(amounts, amount{key: key, count: 1})
+}
+
+func findVersion(amounts []amount, key versionKey) (int, bool) {
+	for _, a := range amounts {
+		if a.key == key {
+			return a.count, true
+		}
+	}
+	return 0, false
+}
+
 func Diff(oldC, newC Closure) Report {
 	r := Report{PathsOld: len(oldC.Sizes), PathsNew: len(newC.Sizes)}
-	packages := make(map[string]*packageVersions)
+	index := make(map[string]int, len(newC.Sizes))
+	packages := make([]packageVersions, 0, len(newC.Sizes))
 	entry := func(name string) *packageVersions {
-		p, ok := packages[name]
+		i, ok := index[name]
 		if !ok {
-			p = &packageVersions{old: make(map[versionKey]int), new: make(map[versionKey]int)}
-			packages[name] = p
+			i = len(packages)
+			index[name] = i
+			packages = append(packages, packageVersions{name: name})
 		}
-		return p
+		return &packages[i]
 	}
 	for path, size := range oldC.Sizes {
 		r.SizeOld += size
@@ -142,7 +163,7 @@ func Diff(oldC, newC Closure) Report {
 		}
 		name, key := packageOf(path)
 		p := entry(name)
-		p.old[key]++
+		p.old = countVersion(p.old, key)
 		p.oldSize += size
 	}
 	for path, size := range newC.Sizes {
@@ -152,18 +173,19 @@ func Diff(oldC, newC Closure) Report {
 		}
 		name, key := packageOf(path)
 		p := entry(name)
-		p.new[key]++
+		p.new = countVersion(p.new, key)
 		p.newSize += size
 	}
-	for _, name := range slices.Sorted(maps.Keys(packages)) {
-		d, ok := diffPackage(name, packages[name])
+	for i := range packages {
+		p := &packages[i]
+		d, ok := diffPackage(p)
 		if !ok {
 			continue
 		}
-		d.Selection = selectionOf(oldC.Selected[name], newC.Selected[name])
+		d.Selection = selectionOf(oldC.Selected[p.name], newC.Selected[p.name])
 		r.Packages = append(r.Packages, d)
 	}
-	slices.SortStableFunc(r.Packages, func(a, b PackageDiff) int {
+	slices.SortFunc(r.Packages, func(a, b PackageDiff) int {
 		return cmp.Or(cmp.Compare(a.Status.group(), b.Status.group()), cmp.Compare(a.Name, b.Name))
 	})
 	return r
@@ -174,23 +196,23 @@ func packageOf(path string) (string, versionKey) {
 	return name, versionKey{version: Version(v), present: ok}
 }
 
-func diffPackage(name string, p *packageVersions) (PackageDiff, bool) {
-	d := PackageDiff{Name: name, SizeDelta: p.newSize - p.oldSize}
+func diffPackage(p *packageVersions) (PackageDiff, bool) {
+	d := PackageDiff{Name: p.name, SizeDelta: p.newSize - p.oldSize}
 	var removed, added []amount
-	for key, oldCount := range p.old {
-		newCount, ok := p.new[key]
+	for _, o := range p.old {
+		newCount, ok := findVersion(p.new, o.key)
 		switch {
 		case !ok:
-			removed = append(removed, amount{key: key, count: oldCount})
-		case newCount != oldCount:
-			d.changes = append(d.changes, change{kind: changeAmount, old: amount{key, oldCount}, new: amount{key, newCount}})
+			removed = append(removed, o)
+		case newCount != o.count:
+			d.changes = append(d.changes, change{kind: changeAmount, old: o, new: amount{o.key, newCount}})
 		default:
 			d.omitted = true
 		}
 	}
-	for key, newCount := range p.new {
-		if _, ok := p.old[key]; !ok {
-			added = append(added, amount{key: key, count: newCount})
+	for _, n := range p.new {
+		if _, ok := findVersion(p.old, n.key); !ok {
+			added = append(added, n)
 		}
 	}
 	if len(removed) == 0 && len(added) == 0 && len(d.changes) == 0 {
