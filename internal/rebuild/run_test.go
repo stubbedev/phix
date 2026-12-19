@@ -2,6 +2,7 @@ package rebuild
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -501,5 +502,41 @@ func TestAddClosureSizes(t *testing.T) {
 	}
 	if err := AddClosureSizes(t.Context(), runner, []Generation{{Path: "/nix/store/c"}}); err == nil {
 		t.Fatal("AddClosureSizes accepted a missing path")
+	}
+}
+
+func TestPreSwitchRunsBetweenConfirmationAndActivation(t *testing.T) {
+	hookErr := errors.New("hook failed")
+	for _, platform := range []config.Platform{config.NixOS, config.Android} {
+		for _, fail := range []bool{false, true} {
+			h := newHost(t, platform)
+			next := h.toplevel("next")
+			h.expectBuild(next)
+			h.expectSetProfile(next)
+			h.runner.On(proctest.Reply{}, next+"/bin/switch-to-configuration")
+			h.runner.On(proctest.Reply{Do: func(proc.Cmd) { h.link(2, next) }}, filepath.Join(next, activateScript))
+			var events []string
+			opts := Options{
+				Diff:    DiffOptions{Mode: DiffNever},
+				Confirm: func(string) (bool, error) { events = append(events, "confirm"); return true, nil },
+				PreSwitch: func(_ context.Context, toplevel string) error {
+					events = append(events, "hook "+toplevel+" after "+strings.Join(h.steps(), ","))
+					if fail {
+						return hookErr
+					}
+					return nil
+				},
+			}
+			_, err := Run(t.Context(), h.runtime(platform), Switch, opts)
+			if want := []string{"confirm", "hook " + next + " after build"}; !slices.Equal(events, want) {
+				t.Errorf("%s: events = %q, want %q", platform, events, want)
+			}
+			if fail != errors.Is(err, hookErr) {
+				t.Errorf("%s: err = %v", platform, err)
+			}
+			if fail && len(h.runner.Calls()) != 1 {
+				t.Errorf("%s: a failed hook still activated: %q", platform, h.steps())
+			}
+		}
 	}
 }

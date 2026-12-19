@@ -806,3 +806,35 @@ func TestTrustPostQuantumAndSSHRecipients(t *testing.T) {
 		t.Fatalf("truncated ssh key exited %d, want 2", code)
 	}
 }
+
+func TestPreSwitchHookFailureNamesTheHook(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "record")
+	script := filepath.Join(dir, "check")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$PHIX_FLAKE\" > " + record + "\necho 'error: closure too big'\nexit 3\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	var errOut bytes.Buffer
+	app := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: &errOut}, Terminal{})
+	rt, err := app.runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks := []config.Hook{{Description: "Check the closure", Exec: script, Args: []string{"--max"}}}
+	err = app.runHooks(t.Context(), rt, preSwitchStage, hooks, "/nix/store/next", rebuild.DetailCondensed)
+	if code, ok := proc.ExitCode(err); !ok || code != 3 || !strings.HasPrefix(err.Error(), `pre-switch hook "Check the closure": `) {
+		t.Fatalf("err = %v", err)
+	}
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "--max /nix/store/next\n" + h.flake + "\n"; string(got) != want {
+		t.Fatalf("hook saw %q, want %q", got, want)
+	}
+	if !strings.Contains(errOut.String(), "closure too big") {
+		t.Fatalf("hook output not shown: %q", errOut.String())
+	}
+}

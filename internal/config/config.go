@@ -125,6 +125,7 @@ type Config struct {
 	Attr       string
 	SSHKey     string
 	ExecPath   []string
+	PreSwitch  []Hook
 	PostSwitch []Hook
 	Commands   []Command
 }
@@ -172,6 +173,7 @@ type file struct {
 	SSHKey   string   `yaml:"ssh_key"`
 	ExecPath []string `yaml:"exec_path"`
 	Hooks    struct {
+		PreSwitch  []fileHook `yaml:"pre_switch"`
 		PostSwitch []fileHook `yaml:"post_switch"`
 	} `yaml:"hooks"`
 	Commands []fileCommand `yaml:"commands"`
@@ -267,7 +269,10 @@ func Parse(data []byte, getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("exec_path entry %q is not an absolute path", dir)
 		}
 	}
-	if cfg.PostSwitch, err = parseHooks(f.Hooks.PostSwitch); err != nil {
+	if cfg.PreSwitch, err = parseHooks(preSwitchKey, f.Hooks.PreSwitch); err != nil {
+		return Config{}, err
+	}
+	if cfg.PostSwitch, err = parseHooks(postSwitchKey, f.Hooks.PostSwitch); err != nil {
 		return Config{}, err
 	}
 	commands, err := parseCommands(f.Commands)
@@ -304,26 +309,31 @@ func parseCommands(in []fileCommand) ([]Command, error) {
 	return out, nil
 }
 
-func parseHooks(in []fileHook) ([]Hook, error) {
+const (
+	preSwitchKey  = "pre_switch"
+	postSwitchKey = "post_switch"
+)
+
+func parseHooks(key string, in []fileHook) ([]Hook, error) {
 	out := make([]Hook, len(in))
 	for i, h := range in {
 		if h.Description == "" {
-			return nil, fmt.Errorf("post_switch hook %d has no description", i)
+			return nil, fmt.Errorf("%s hook %d has no description", key, i)
 		}
 		if !filepath.IsAbs(h.Exec) {
-			return nil, fmt.Errorf("post_switch hook %q: exec %q is not an absolute path", h.Description, h.Exec)
+			return nil, fmt.Errorf("%s hook %q: exec %q is not an absolute path", key, h.Description, h.Exec)
 		}
-		env, err := envVars(h.Description, "env", h.Env)
+		env, err := envVars(key, h.Description, "env", h.Env)
 		if err != nil {
 			return nil, err
 		}
-		secretEnv, err := envVars(h.Description, "secret_env", h.SecretEnv)
+		secretEnv, err := envVars(key, h.Description, "secret_env", h.SecretEnv)
 		if err != nil {
 			return nil, err
 		}
 		for _, v := range secretEnv {
 			if v.Value == "" {
-				return nil, fmt.Errorf("post_switch hook %q: secret_env %s names no secret", h.Description, v.Name)
+				return nil, fmt.Errorf("%s hook %q: secret_env %s names no secret", key, h.Description, v.Name)
 			}
 		}
 		out[i] = Hook{Description: h.Description, Exec: h.Exec, Args: h.Args, Env: env, SecretEnv: secretEnv}
@@ -331,11 +341,11 @@ func parseHooks(in []fileHook) ([]Hook, error) {
 	return out, nil
 }
 
-func envVars(hook, field string, in map[string]string) ([]EnvVar, error) {
+func envVars(key, hook, field string, in map[string]string) ([]EnvVar, error) {
 	out := make([]EnvVar, 0, len(in))
 	for _, name := range slices.Sorted(maps.Keys(in)) {
 		if !envNamePattern.MatchString(name) {
-			return nil, fmt.Errorf("post_switch hook %q: %s name %q is not an environment variable name", hook, field, name)
+			return nil, fmt.Errorf("%s hook %q: %s name %q is not an environment variable name", key, hook, field, name)
 		}
 		out = append(out, EnvVar{Name: name, Value: in[name]})
 	}

@@ -93,6 +93,7 @@ type Options struct {
 	Extra      []string
 	Diff       DiffOptions
 	Confirm    func(question string) (bool, error)
+	PreSwitch  func(ctx context.Context, toplevel string) error
 	Detail     Detail
 }
 
@@ -148,7 +149,7 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		}
 	}
 	if spec.activates {
-		if err := confirm(opts, spec.question); err != nil {
+		if err := approve(ctx, opts, spec.question, path); err != nil {
 			return "", err
 		}
 	}
@@ -187,7 +188,7 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 		if err := diffClosures(ctx, rt, rt.Paths.Profile, path, opts.Diff); err != nil {
 			return "", err
 		}
-		if err := confirm(opts, androidQuestion); err != nil {
+		if err := approve(ctx, opts, androidQuestion, path); err != nil {
 			return "", err
 		}
 		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
@@ -213,6 +214,16 @@ func printActivated(c ui.Console, v Verb, profile string) error {
 	}
 	c.Log().Done("%s", spec.done(id))
 	return nil
+}
+
+func approve(ctx context.Context, opts Options, question, toplevel string) error {
+	if err := confirm(opts, question); err != nil {
+		return err
+	}
+	if opts.PreSwitch == nil {
+		return nil
+	}
+	return opts.PreSwitch(ctx, toplevel)
 }
 
 func confirm(opts Options, question string) error {

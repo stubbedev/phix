@@ -17,6 +17,9 @@ platform: nixos
 attr: desktop
 ssh_key: /home/u/.ssh/id_ed25519
 hooks:
+  pre_switch:
+    - description: Checking the closure
+      exec: /nix/store/x-check/bin/check
   post_switch:
     - description: Pushing the closure
       exec: /nix/store/x-push/bin/push
@@ -59,6 +62,9 @@ func TestParseValid(t *testing.T) {
 		Env:         []EnvVar{{"A_FIRST", "1"}, {"PUSH_URL", "https://cache.example"}},
 		SecretEnv:   []EnvVar{{"PUSH_TOKEN", "push-token"}},
 	}
+	if pre := (Hook{Description: "Checking the closure", Exec: "/nix/store/x-check/bin/check", Env: []EnvVar{}, SecretEnv: []EnvVar{}}); len(cfg.PreSwitch) != 1 || !reflect.DeepEqual(cfg.PreSwitch[0], pre) {
+		t.Fatalf("pre_switch = %+v", cfg.PreSwitch)
+	}
 	if len(cfg.PostSwitch) != 1 || !reflect.DeepEqual(cfg.PostSwitch[0], want) {
 		t.Fatalf("post_switch = %+v", cfg.PostSwitch)
 	}
@@ -91,6 +97,7 @@ func TestParseRejects(t *testing.T) {
 		"bad attr":           strings.Replace(validConfig, "attr: desktop", "attr: a.b", 1),
 		"relative ssh key":   strings.Replace(validConfig, "/home/u/.ssh/id_ed25519", "id_ed25519", 1),
 		"relative hook":      strings.Replace(validConfig, "/nix/store/x-push/bin/push", "push", 1),
+		"relative pre hook":  strings.Replace(validConfig, "/nix/store/x-check/bin/check", "check", 1),
 		"hook description":   strings.Replace(validConfig, "description: Pushing the closure", "description: \"\"", 1),
 		"bad env name":       strings.Replace(validConfig, "PUSH_URL:", "PUSH-URL:", 1),
 		"empty secret":       strings.Replace(validConfig, "PUSH_TOKEN: push-token", "PUSH_TOKEN: \"\"", 1),

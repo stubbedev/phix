@@ -50,7 +50,7 @@
         args = lib.mkOption {
           type = lib.types.listOf lib.types.str;
           default = [];
-          description = "Arguments before the activated generation, which phix always appends last.";
+          description = "Arguments before the generation's store path, which phix always appends last.";
         };
         env = lib.mkOption {
           type = lib.types.attrsOf lib.types.str;
@@ -121,6 +121,18 @@
         '';
       };
 
+      preSwitch = lib.mkOption {
+        type = lib.types.listOf hookType;
+        default = [];
+        description = ''
+          Hooks `phix switch` and `phix upgrade` run after the build, the
+          closure diff and the `--ask` confirmation and before activation,
+          with the new system's store path as the last argument and
+          PHIX_FLAKE set to the flake directory. A hook that exits non-zero
+          aborts the switch before anything is activated.
+        '';
+      };
+
       postSwitch = lib.mkOption {
         type = lib.types.listOf hookType;
         default = [];
@@ -139,12 +151,15 @@
           inherit (cfg) flake platform attr commands;
           ssh_key = cfg.sshKey;
           exec_path = lib.optional android "${pkgs.systemd}/bin";
-          hooks.post_switch =
-            map (hook: {
+          hooks = let
+            renderHooks = map (hook: {
               inherit (hook) description exec args env;
               secret_env = hook.secretEnv;
-            })
-            cfg.postSwitch;
+            });
+          in {
+            pre_switch = renderHooks cfg.preSwitch;
+            post_switch = renderHooks cfg.postSwitch;
+          };
         };
       }
       (lib.mkIf android {

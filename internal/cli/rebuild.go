@@ -155,9 +155,21 @@ func withRoot(ctx context.Context, rt rebuild.Runtime, v rebuild.Verb, fn func()
 	return fn()
 }
 
+const (
+	preSwitchStage  = "pre-switch"
+	postSwitchStage = "post-switch"
+)
+
 func (a *App) rebuildAndHook(ctx context.Context, rt rebuild.Runtime, v rebuild.Verb, opts rebuild.Options) error {
+	if v != rebuild.Switch {
+		_, err := rebuild.Run(ctx, rt, v, opts)
+		return err
+	}
+	opts.PreSwitch = func(ctx context.Context, toplevel string) error {
+		return a.runHooks(ctx, rt, preSwitchStage, rt.Config.PreSwitch, toplevel, opts.Detail)
+	}
 	path, err := rebuild.Run(ctx, rt, v, opts)
-	if err != nil || v != rebuild.Switch {
+	if err != nil {
 		return err
 	}
 	return a.postSwitch(ctx, rt, path, opts.Detail)
@@ -166,11 +178,15 @@ func (a *App) rebuildAndHook(ctx context.Context, rt rebuild.Runtime, v rebuild.
 func (a *App) postSwitch(ctx context.Context, rt rebuild.Runtime, generation string, detail rebuild.Detail) error {
 	activated, err := config.Load(a.cfgPath, os.Getenv)
 	if err != nil {
-		return fmt.Errorf("loading the post-switch hooks of generation %s: %w", generation, err)
+		return fmt.Errorf("loading the %s hooks of generation %s: %w", postSwitchStage, generation, err)
 	}
-	for _, hook := range activated.PostSwitch {
-		if err := a.runHook(ctx, rt, hook, generation, detail); err != nil {
-			return fmt.Errorf("post-switch hook %q: %w", hook.Description, err)
+	return a.runHooks(ctx, rt, postSwitchStage, activated.PostSwitch, generation, detail)
+}
+
+func (a *App) runHooks(ctx context.Context, rt rebuild.Runtime, stage string, hooks []config.Hook, toplevel string, detail rebuild.Detail) error {
+	for _, hook := range hooks {
+		if err := a.runHook(ctx, rt, hook, toplevel, detail); err != nil {
+			return fmt.Errorf("%s hook %q: %w", stage, hook.Description, err)
 		}
 	}
 	return nil

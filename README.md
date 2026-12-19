@@ -118,6 +118,12 @@ The flake exports `homeManagerModules.default`:
         exec = lib.getExe myCleanScript;
       }
     ];
+    preSwitch = [
+      {
+        description = "Refuse closures over 20 GiB";
+        exec = lib.getExe closureSizeCheck;
+      }
+    ];
     postSwitch = [
       {
         description = "Push the system closure to the binary cache";
@@ -131,8 +137,12 @@ The flake exports `homeManagerModules.default`:
 
 It renders `~/.config/phix/config.yaml`, which phix decodes strictly.
 `commands` become `phix <name> [args]`, listed in help and completion.
+`preSwitch` hooks run during `switch` and `upgrade` after the build, the
+closure diff and the `--ask` confirmation and before activation, with the
+new system's store path as their last argument; one that exits non-zero
+aborts the switch with an error naming it, before anything is activated.
 `postSwitch` hooks run after a successful `switch` or `upgrade` with the
-activated generation as their last argument and `PHIX_FLAKE` set;
+activated generation as their last argument. Both get `PHIX_FLAKE` set;
 `secretEnv` variables are decrypted from sops secrets under the flake's
 `secrets/`, and a hook whose secret does not exist yet is skipped with a
 warning.
