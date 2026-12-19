@@ -155,3 +155,33 @@ func TestDefaultPath(t *testing.T) {
 		t.Fatal("DefaultPath succeeded without HOME")
 	}
 }
+
+func TestPlatforms(t *testing.T) {
+	cases := []struct {
+		platform       Platform
+		name           string
+		configurations string
+		profile        string
+		running        string
+		root           bool
+	}{
+		{NixOS, "nixos", "nixosConfigurations", "/nix/var/nix/profiles/system", "/run/current-system", true},
+		{Android, "android", "nixOnDroidConfigurations", "/nix/var/nix/profiles/nix-on-droid", "", false},
+	}
+	for _, c := range cases {
+		p := c.platform
+		if p.String() != c.name || p.Configurations() != c.configurations || p.Profile() != c.profile || p.RunningLink() != c.running || p.RootProfile() != c.root {
+			t.Errorf("%s facts = %q %q %q %v", p, p.Configurations(), p.Profile(), p.RunningLink(), p.RootProfile())
+		}
+		if parsed, err := ParsePlatform(c.name); err != nil || parsed != p {
+			t.Errorf("ParsePlatform(%q) = %v, %v", c.name, parsed, err)
+		}
+		cfg := Config{Flake: "/f", Platform: p, Attr: "desktop"}
+		if got, want := cfg.Installable("a", "b"), "path:/f#"+c.configurations+".desktop.a.b"; got != want {
+			t.Errorf("Installable = %q, want %q", got, want)
+		}
+	}
+	if _, err := ParsePlatform("darwin"); err == nil || err.Error() != `platform "darwin" is not one of nixos, android` {
+		t.Fatalf("ParsePlatform(darwin) = %v", err)
+	}
+}

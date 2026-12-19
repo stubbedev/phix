@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -29,23 +30,65 @@ const (
 	Android
 )
 
-func (p Platform) String() string {
-	switch p {
-	case NixOS:
-		return "nixos"
-	case Android:
-		return "android"
-	}
-	return fmt.Sprintf("Platform(%d)", int(p))
+const profilesDir = "/nix/var/nix/profiles/"
+
+type platformSpec struct {
+	name           string
+	label          string
+	configurations string
+	profile        string
+	running        string
+	rootProfile    bool
 }
 
+var platformSpecs = [...]platformSpec{
+	NixOS: {
+		name:           "nixos",
+		label:          "NixOS",
+		configurations: "nixosConfigurations",
+		profile:        profilesDir + "system",
+		running:        "/run/current-system",
+		rootProfile:    true,
+	},
+	Android: {
+		name:           "android",
+		label:          "nix-on-droid",
+		configurations: "nixOnDroidConfigurations",
+		profile:        profilesDir + "nix-on-droid",
+	},
+}
+
+func Platforms() []Platform {
+	out := make([]Platform, 0, len(platformSpecs)-1)
+	for p := NixOS; int(p) < len(platformSpecs); p++ {
+		out = append(out, p)
+	}
+	return out
+}
+
+func (p Platform) spec() platformSpec { return platformSpecs[p] }
+
+func (p Platform) String() string { return p.spec().name }
+
+func (p Platform) Label() string { return p.spec().label }
+
+func (p Platform) Configurations() string { return p.spec().configurations }
+
+func (p Platform) Profile() string { return p.spec().profile }
+
+func (p Platform) RunningLink() string { return p.spec().running }
+
+func (p Platform) RootProfile() bool { return p.spec().rootProfile }
+
 func ParsePlatform(s string) (Platform, error) {
-	for _, p := range []Platform{NixOS, Android} {
+	names := make([]string, 0, len(platformSpecs)-1)
+	for _, p := range Platforms() {
 		if p.String() == s {
 			return p, nil
 		}
+		names = append(names, p.String())
 	}
-	return 0, fmt.Errorf("platform %q is not one of nixos, android", s)
+	return 0, fmt.Errorf("platform %q is not one of %s", s, strings.Join(names, ", "))
 }
 
 type Choice struct {
@@ -84,6 +127,12 @@ type Config struct {
 }
 
 func (c Config) FlakeRef() string { return "path:" + c.Flake }
+
+func (c Config) Configurations() string { return c.FlakeRef() + "#" + c.Platform.Configurations() }
+
+func (c Config) Installable(attrPath ...string) string {
+	return c.Configurations() + "." + strings.Join(append([]string{c.Attr}, attrPath...), ".")
+}
 
 func (c Config) SopsConfig() string { return filepath.Join(c.Flake, ".sops.yaml") }
 

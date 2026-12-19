@@ -36,7 +36,7 @@ func newHost(t *testing.T, platform config.Platform) *host {
 	if err := os.MkdirAll(filepath.Join(dir, "profiles"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	name := filepath.Base(Profile(platform))
+	name := filepath.Base(platform.Profile())
 	h := &host{t: t, dir: dir, runner: new(proctest.Runner), paths: Paths{
 		Profile: filepath.Join(dir, "profiles", name),
 		Systemd: filepath.Join(dir, "run", "systemd", "system"),

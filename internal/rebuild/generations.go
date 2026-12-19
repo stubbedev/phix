@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/stubbedev/phix/internal/closure"
-	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 )
@@ -32,13 +31,6 @@ type Generation struct {
 	ClosureSize     int64     `json:"closureSize,omitempty"`
 	Boot            bool      `json:"boot"`
 	Running         bool      `json:"running"`
-}
-
-func RunningLink(p config.Platform) string {
-	if p == config.Android {
-		return ""
-	}
-	return currentSystem
 }
 
 func generationPath(profile string, id int) string {
@@ -219,10 +211,11 @@ func readKernelVersion(generation string) (string, error) {
 	return entries[0].Name(), nil
 }
 
-func WriteGenerations(w io.Writer, st ui.Style, gens []Generation, platform config.Platform) error {
+func WriteGenerations(w io.Writer, st ui.Style, gens []Generation) error {
 	specialised := slices.ContainsFunc(gens, func(g Generation) bool { return len(g.Specialisations) > 0 })
+	system := slices.ContainsFunc(gens, func(g Generation) bool { return g.NixOSVersion != "" })
 	t := ui.Table{Header: []string{"Generation", "Build date"}}
-	if platform == config.NixOS {
+	if system {
 		t.Header = append(t.Header, "NixOS version", "Kernel")
 	}
 	if specialised {
@@ -231,7 +224,7 @@ func WriteGenerations(w io.Writer, st ui.Style, gens []Generation, platform conf
 	t.Header = append(t.Header, "Closure size")
 	for _, g := range gens {
 		row := []string{generationLabel(st, g), st.Paint(g.Date.Format(DateLayout), ui.Gray)}
-		if platform == config.NixOS {
+		if system {
 			row = append(row, st.Paint(g.NixOSVersion, ui.Cyan), st.Paint(g.Kernel, ui.Yellow))
 		}
 		if specialised {

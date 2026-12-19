@@ -256,7 +256,7 @@ func (a *App) generationsCmd() *cobra.Command {
 			if asJSON {
 				return rebuild.WriteGenerationsJSON(a.console.Stdout, gens)
 			}
-			return rebuild.WriteGenerations(a.console.Stdout, a.console.OutStyle, gens, cfg.Platform)
+			return rebuild.WriteGenerations(a.console.Stdout, a.console.OutStyle, gens)
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the generations as JSON")

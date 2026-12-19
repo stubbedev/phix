@@ -25,11 +25,8 @@ import (
 )
 
 const (
-	SystemProfile = "/nix/var/nix/profiles/system"
-	DroidProfile  = "/nix/var/nix/profiles/nix-on-droid"
-	currentSystem = "/run/current-system"
-
 	androidQuestion = "Activate this configuration?"
+	androidOutput   = "activationPackage"
 )
 
 type Runtime struct {
@@ -49,7 +46,7 @@ type Paths struct {
 }
 
 func DefaultPaths(p config.Platform) Paths {
-	return Paths{Profile: Profile(p), Running: RunningLink(p), Systemd: systemdRuntimeDir}
+	return Paths{Profile: p.Profile(), Running: p.RunningLink(), Systemd: systemdRuntimeDir}
 }
 
 type DiffMode int
@@ -91,33 +88,37 @@ type Options struct {
 	Detail     Detail
 }
 
-func Profile(p config.Platform) string {
-	if p == config.Android {
-		return DroidProfile
-	}
-	return SystemProfile
+func NeedsRoot(p config.Platform, v Verb) bool {
+	return p.RootProfile() && v.Activates()
 }
 
-func NeedsRoot(p config.Platform, v Verb) bool {
-	return p == config.NixOS && v.Activates()
+type platformFlow struct {
+	run      func(context.Context, Runtime, Verb, Options) (string, error)
+	rollback func(context.Context, Runtime, int) error
+}
+
+var platformFlows = [...]platformFlow{
+	config.NixOS:   {run: runNixOS, rollback: rollbackNixOS},
+	config.Android: {run: runAndroid, rollback: rollbackAndroid},
+}
+
+func buildStep(rt Runtime) {
+	st := rt.Console.ErrStyle
+	rt.Console.Log().StepWith(st.Icons().Build, "Building %s configuration %s", rt.Config.Platform.Label(), st.Paint(rt.Config.Attr, ui.Bold))
 }
 
 func Run(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
 	if opts.Bootloader == InstallBootloader && !v.Activates() {
 		return "", fmt.Errorf("%s: --install-bootloader only applies to verbs that activate", v)
 	}
-	if rt.Config.Platform == config.Android {
-		return runAndroid(ctx, rt, v, opts)
-	}
-	return runNixOS(ctx, rt, v, opts)
+	return platformFlows[rt.Config.Platform].run(ctx, rt, v, opts)
 }
 
 func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
 	spec := v.spec()
-	installable := fmt.Sprintf("%s#nixosConfigurations.%s.%s", rt.Config.FlakeRef(), rt.Config.Attr, v.nixosAttr())
-	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Build, "Building NixOS configuration %s", rt.Console.ErrStyle.Paint(rt.Config.Attr, ui.Bold))
+	buildStep(rt)
 	path, err := nixBuild(ctx, rt, buildSpec{
-		installable: installable,
+		installable: rt.Config.Installable(v.nixosAttr()),
 		linkResult:  spec.linksResult,
 		dryRun:      spec.dryRun,
 		extra:       opts.Extra,
@@ -164,10 +165,9 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 	if !spec.android {
 		return "", fmt.Errorf("%s: unavailable on Android; supported rebuild verbs: %s", v, strings.Join(androidVerbs(), ", "))
 	}
-	installable := fmt.Sprintf("%s#nixOnDroidConfigurations.%s.activationPackage", rt.Config.FlakeRef(), rt.Config.Attr)
-	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Build, "Building nix-on-droid configuration %s", rt.Console.ErrStyle.Paint(rt.Config.Attr, ui.Bold))
+	buildStep(rt)
 	path, err := nixBuild(ctx, rt, buildSpec{
-		installable: installable,
+		installable: rt.Config.Installable(androidOutput),
 		linkResult:  spec.linksResult,
 		impure:      true,
 		extra:       opts.Extra,
@@ -358,9 +358,10 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 	if generation < 0 {
 		return fmt.Errorf("rollback: generation %d is not a generation number", generation)
 	}
-	if rt.Config.Platform == config.Android {
-		return rollbackAndroid(ctx, rt, generation)
-	}
+	return platformFlows[rt.Config.Platform].rollback(ctx, rt, generation)
+}
+
+func rollbackNixOS(ctx context.Context, rt Runtime, generation int) error {
 	profile := rt.Paths.Profile
 	argv := elevate.Command("nix-env", "--rollback", "-p", profile)
 	if generation > 0 {
@@ -397,11 +398,8 @@ func rollbackAndroid(ctx context.Context, rt Runtime, generation int) error {
 }
 
 func HostAttrs(ctx context.Context, r proc.Runner, cfg config.Config) ([]string, error) {
-	set := "nixosConfigurations"
-	if cfg.Platform == config.Android {
-		set = "nixOnDroidConfigurations"
-	}
-	argv := nixcmd.Argv("eval", "--json", cfg.FlakeRef()+"#"+set, "--apply", "builtins.attrNames")
+	set := cfg.Platform.Configurations()
+	argv := nixcmd.Argv("eval", "--json", cfg.Configurations(), "--apply", "builtins.attrNames")
 	out, err := proc.Output(ctx, proc.Quiet(r), proc.Cmd{Argv: argv, Stdin: strings.NewReader("")})
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", set, err)
@@ -414,11 +412,7 @@ func HostAttrs(ctx context.Context, r proc.Runner, cfg config.Config) ([]string,
 }
 
 func Repl(ctx context.Context, rt Runtime, extra []string) error {
-	attr := "nixosConfigurations." + rt.Config.Attr
-	if rt.Config.Platform == config.Android {
-		attr = "nixOnDroidConfigurations." + rt.Config.Attr
-	}
-	argv := nixcmd.Argv("repl", rt.Config.FlakeRef()+"#"+attr)
+	argv := nixcmd.Argv("repl", rt.Config.Installable())
 	return rt.Runner.Run(ctx, rt.Console.Cmd(append(argv, extra...)...))
 }
 
@@ -427,7 +421,7 @@ func GC(ctx context.Context, rt Runtime, args []string) error {
 		args = []string{"-d"}
 	}
 	argv := append([]string{"nix-collect-garbage"}, args...)
-	if rt.Config.Platform == config.NixOS {
+	if rt.Config.Platform.RootProfile() {
 		argv = elevate.Command(argv...)
 	}
 	rt.Console.Log().Step("Collecting garbage")

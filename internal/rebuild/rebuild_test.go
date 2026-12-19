@@ -190,7 +190,7 @@ func TestWriteGenerations(t *testing.T) {
 		{ID: 1, Date: date, NixOSVersion: "26.05.1", Kernel: "6.17.1", ClosureSize: 13 << 30},
 	}
 	var out bytes.Buffer
-	if err := WriteGenerations(&out, ui.Style{}, gens, config.NixOS); err != nil {
+	if err := WriteGenerations(&out, ui.Style{}, gens); err != nil {
 		t.Fatal(err)
 	}
 	want := "Generation   Build date            NixOS version  Kernel   Specialisations  Closure size\n" +
@@ -202,8 +202,8 @@ func TestWriteGenerations(t *testing.T) {
 	}
 
 	out.Reset()
-	gens[0].Running = true
-	if err := WriteGenerations(&out, ui.Style{}, gens[:1], config.Android); err != nil {
+	android := []Generation{{ID: 3, Date: date, Boot: true, Running: true, ClosureSize: 15 << 30}}
+	if err := WriteGenerations(&out, ui.Style{}, android); err != nil {
 		t.Fatal(err)
 	}
 	if want := "Generation   Build date            Closure size\n3 (current)  2026-11-17 06:30:00Z  15.00 GiB\n"; out.String() != want {
@@ -211,7 +211,7 @@ func TestWriteGenerations(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := WriteGenerationsJSON(&out, gens[:1]); err != nil {
+	if err := WriteGenerationsJSON(&out, android); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{`"generation": 3`, `"boot": true`, `"running": true`, `"closureSize": 16106127360`} {
