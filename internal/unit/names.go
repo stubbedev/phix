@@ -161,5 +161,3 @@ func (n Name) WithKind(k Kind) Name {
 	n.kind = k
 	return n
 }
-
-func (n Name) IsZero() bool { return n.kind == 0 }

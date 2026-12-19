@@ -75,13 +75,6 @@ type Set struct {
 	Errors map[Name]error
 }
 
-func (s *Set) Names() []Name {
-	names := slices.Collect(maps.Keys(s.Units))
-	names = append(names, slices.Collect(maps.Keys(s.Errors))...)
-	slices.SortFunc(names, func(a, b Name) int { return strings.Compare(a.String(), b.String()) })
-	return names
-}
-
 type index struct {
 	fragments map[string]string
 	dropins   map[string]map[string]string

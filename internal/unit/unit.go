@@ -27,13 +27,6 @@ type Unit struct {
 	Socket            *SocketConfig
 }
 
-func (u *Unit) Label() string {
-	if u.Description != "" {
-		return u.Description
-	}
-	return u.Name.String()
-}
-
 type Deps struct {
 	Wants     []Name
 	Requires  []Name
