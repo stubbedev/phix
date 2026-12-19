@@ -204,7 +204,7 @@ func TestRunNixOSActivatesThroughSudo(t *testing.T) {
 	h.expectBuild(next)
 	h.expectSetProfile(next)
 	h.runner.On(proctest.Reply{}, next+"/bin/switch-to-configuration")
-	if _, err := Run(t.Context(), h.runtime(config.NixOS), Switch, Options{InstallBootloader: true, Diff: DiffOptions{Mode: DiffNever}}); err != nil {
+	if _, err := Run(t.Context(), h.runtime(config.NixOS), Switch, Options{Bootloader: InstallBootloader, Diff: DiffOptions{Mode: DiffNever}}); err != nil {
 		t.Fatal(err)
 	}
 	argvs := h.runner.Argvs()

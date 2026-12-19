@@ -61,8 +61,8 @@ func TestCommitLockPushes(t *testing.T) {
 	if has, err := r.hasUpstream(ctx); err != nil || !has {
 		t.Fatalf("hasUpstream = %v, %v", has, err)
 	}
-	if err := r.commitLock(ctx, true); err != nil {
-		t.Fatal(err)
+	if committed, err := r.commitLock(ctx); err != nil || committed {
+		t.Fatalf("commitLock of an unchanged lock = %v, %v", committed, err)
 	}
 	if strings.Contains(out.String(), "Committed") {
 		t.Fatalf("committed an unchanged lock: %s", out)
@@ -71,9 +71,10 @@ func TestCommitLockPushes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, lockFile), []byte(`{"v":2}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.commitLock(ctx, true); err != nil {
-		t.Fatal(err)
+	if committed, err := r.commitLock(ctx); err != nil || !committed {
+		t.Fatalf("commitLock = %v, %v", committed, err)
 	}
+	r.push(ctx)
 	if got := git(t, upstream, "log", "-1", "--format=%s"); got != "chore: update flake.lock" {
 		t.Fatalf("upstream head = %q, output: %s", got, out)
 	}
@@ -94,9 +95,10 @@ func TestCommitLockRebasesBeforeRetry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, lockFile), []byte(`{"v":3}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.commitLock(context.Background(), true); err != nil {
-		t.Fatal(err)
+	if committed, err := r.commitLock(t.Context()); err != nil || !committed {
+		t.Fatalf("commitLock = %v, %v", committed, err)
 	}
+	r.push(t.Context())
 	log := git(t, upstream, "log", "--format=%s")
 	if log != "chore: update flake.lock\nelsewhere\ninit" {
 		t.Fatalf("upstream log = %q, output: %s", log, out)

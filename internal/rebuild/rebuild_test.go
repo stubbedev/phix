@@ -325,7 +325,7 @@ func TestBuildTimes(t *testing.T) {
 }
 
 func TestParseRunRejectsInstallBootloaderOnBuild(t *testing.T) {
-	if _, err := Run(t.Context(), Runtime{Config: config.Config{Platform: config.NixOS}}, Build, Options{InstallBootloader: true}); err == nil {
+	if _, err := Run(t.Context(), Runtime{Config: config.Config{Platform: config.NixOS}}, Build, Options{Bootloader: InstallBootloader}); err == nil {
 		t.Fatal("Run accepted --install-bootloader for build")
 	}
 }

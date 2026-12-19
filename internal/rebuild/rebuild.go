@@ -84,11 +84,11 @@ const diffFullFlag = "--diff-full"
 var ErrDeclined = errors.New("declined to activate the new configuration")
 
 type Options struct {
-	InstallBootloader bool
-	Extra             []string
-	Diff              DiffOptions
-	Confirm           func(question string) (bool, error)
-	Verbose           bool
+	Bootloader Bootloader
+	Extra      []string
+	Diff       DiffOptions
+	Confirm    func(question string) (bool, error)
+	Detail     Detail
 }
 
 func Profile(p config.Platform) string {
@@ -103,7 +103,7 @@ func NeedsRoot(p config.Platform, v Verb) bool {
 }
 
 func Run(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
-	if opts.InstallBootloader && !v.Activates() {
+	if opts.Bootloader == InstallBootloader && !v.Activates() {
 		return "", fmt.Errorf("%s: --install-bootloader only applies to verbs that activate", v)
 	}
 	if rt.Config.Platform == config.Android {
@@ -153,7 +153,7 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 		return path, nil
 	}
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
-	if err := switchToConfiguration(ctx, rt, path, v.String(), opts.InstallBootloader, opts.Verbose); err != nil {
+	if err := switchToConfiguration(ctx, rt, path, v, activation{bootloader: opts.Bootloader, detail: opts.Detail}); err != nil {
 		return "", err
 	}
 	return path, printActivated(rt.Console, v, rt.Paths.Profile)
@@ -184,7 +184,7 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 		}
 		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
 		activate := proc.Cmd{Argv: []string{filepath.Join(path, "activate")}, Stdin: rt.Console.Stdin}
-		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, ui.Verbosity(activationFormat(), opts.Verbose)); err != nil {
+		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, opts.Detail.Format(activationFormat())); err != nil {
 			return "", err
 		}
 		return path, printActivated(rt.Console, v, rt.Paths.Profile)
@@ -371,7 +371,7 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 		return err
 	}
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", Switch.spec().step)
-	if err := switchToConfiguration(ctx, rt, profile, Switch.String(), false, false); err != nil {
+	if err := switchToConfiguration(ctx, rt, profile, Switch, activation{}); err != nil {
 		return err
 	}
 	return printActivated(rt.Console, Switch, profile)

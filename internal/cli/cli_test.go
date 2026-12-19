@@ -555,7 +555,7 @@ func TestNixFlagsTranslate(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "--show-trace --print-build-logs -v -v --max-jobs auto --cores 4 --option substitute false --override-input nixpkgs path:/x --repair x"
-	if strings.Join(got.Extra, " ") != want || !got.InstallBootloader || got.Confirm != nil {
+	if strings.Join(got.Extra, " ") != want || got.Bootloader != rebuild.InstallBootloader || got.Detail != rebuild.DetailFull || got.Confirm != nil {
 		t.Fatalf("options = %+v\nwant extra %q", got, want)
 	}
 	if got.Diff != (rebuild.DiffOptions{Mode: rebuild.DiffNever, Full: true}) {
@@ -680,7 +680,7 @@ func TestPostSwitchHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := app.runHook(t.Context(), rt, rt.Config.PostSwitch[0], "/nix/store/gen", false); err != nil {
+	if err := app.runHook(t.Context(), rt, rt.Config.PostSwitch[0], "/nix/store/gen", rebuild.DetailCondensed); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(record)
@@ -698,7 +698,7 @@ func TestPostSwitchHook(t *testing.T) {
 	if err := os.Remove(record); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.runHook(t.Context(), rt, rt.Config.PostSwitch[1], "/nix/store/gen", false); err != nil {
+	if err := app.runHook(t.Context(), rt, rt.Config.PostSwitch[1], "/nix/store/gen", rebuild.DetailCondensed); err != nil {
 		t.Fatal(err)
 	}
 	if want := "> Needs a token\n! skipped: secrets/push-token is missing, run phix secret set push-token\n"; errOut.String() != want {
@@ -734,7 +734,7 @@ func TestPostSwitchRunsTheActivatedGenerationsHooks(t *testing.T) {
 	if err := os.WriteFile(cfgPath, bytes.ReplaceAll(cfg, []byte(previous), []byte(activated)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.postSwitch(t.Context(), rt, "/nix/store/gen", false); err != nil {
+	if err := app.postSwitch(t.Context(), rt, "/nix/store/gen", rebuild.DetailCondensed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(activated + ".ran"); err != nil {

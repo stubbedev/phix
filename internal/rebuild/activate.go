@@ -90,8 +90,31 @@ func unitLine(st ui.Style, action unitAction, user bool, units []string) string 
 	return line
 }
 
-func switchToConfiguration(ctx context.Context, rt Runtime, toplevel, action string, installBootloader, verbose bool) error {
-	argv := []string{"env", "PATH=" + os.Getenv("PATH"), "NIXOS_INSTALL_BOOTLOADER=" + boolFlag(installBootloader)}
+type Bootloader int
+
+const (
+	KeepBootloader Bootloader = iota
+	InstallBootloader
+)
+
+var bootloaderEnv = [...]string{KeepBootloader: "0", InstallBootloader: "1"}
+
+type Detail int
+
+const (
+	DetailCondensed Detail = iota
+	DetailFull
+)
+
+func (d Detail) Format(f ui.LineFormat) ui.LineFormat { return ui.Verbosity(f, d == DetailFull) }
+
+type activation struct {
+	bootloader Bootloader
+	detail     Detail
+}
+
+func switchToConfiguration(ctx context.Context, rt Runtime, toplevel string, v Verb, a activation) error {
+	argv := []string{"env", "PATH=" + os.Getenv("PATH"), "NIXOS_INSTALL_BOOTLOADER=" + bootloaderEnv[a.bootloader]}
 	for _, key := range []string{"LOCALE_ARCHIVE", "NIXOS_NO_CHECK"} {
 		if v, ok := os.LookupEnv(key); ok {
 			argv = append(argv, key+"="+v)
@@ -102,9 +125,9 @@ func switchToConfiguration(ctx context.Context, rt Runtime, toplevel, action str
 		return err
 	}
 	argv = append(argv, prefix...)
-	argv = append(argv, toplevel+"/bin/switch-to-configuration", action)
+	argv = append(argv, toplevel+"/bin/switch-to-configuration", v.String())
 	cmd := proc.Cmd{Argv: elevate.Command(argv...), Stdin: rt.Console.Stdin}
-	return indent.Run(ctx, rt.Runner, rt.Console.Log(), cmd, ui.Verbosity(activationFormat(), verbose))
+	return indent.Run(ctx, rt.Runner, rt.Console.Log(), cmd, a.detail.Format(activationFormat()))
 }
 
 func systemdRun(ctx context.Context, rt Runtime) ([]string, error) {
@@ -143,11 +166,4 @@ func parseSystemdVersion(out []byte) (int, error) {
 		return 0, fmt.Errorf("parsing systemd version %q: %w", m[1], err)
 	}
 	return v, nil
-}
-
-func boolFlag(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
 }
