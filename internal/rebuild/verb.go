@@ -15,105 +15,142 @@ const (
 	BuildVMWithBootloader
 )
 
-var verbNames = []struct {
-	verb Verb
-	name string
-}{
-	{Switch, "switch"},
-	{Boot, "boot"},
-	{Test, "test"},
-	{Build, "build"},
-	{DryBuild, "dry-build"},
-	{DryActivate, "dry-activate"},
-	{BuildVM, "build-vm"},
-	{BuildVMWithBootloader, "build-vm-with-bootloader"},
+type output int
+
+const (
+	outputToplevel output = iota
+	outputVM
+	outputVMWithBootloader
+)
+
+var outputAttrs = [...]string{
+	outputToplevel:         "config.system.build.toplevel",
+	outputVM:               "config.system.build.vm",
+	outputVMWithBootloader: "config.system.build.vmWithBootLoader",
 }
 
+const activatingStep = "Activating configuration"
+
+type verbSpec struct {
+	name        string
+	summary     string
+	android     bool
+	output      output
+	linksResult bool
+	dryRun      bool
+	activates   bool
+	setsProfile bool
+	step        string
+	question    string
+	done        func(generation int) string
+}
+
+func generationDone(format string) func(int) string {
+	return func(generation int) string { return fmt.Sprintf(format, generation) }
+}
+
+func fixedDone(message string) func(int) string {
+	return func(int) string { return message }
+}
+
+var verbSpecs = [...]verbSpec{
+	Switch: {
+		name:        "switch",
+		summary:     "Build, show the closure diff, activate and make it the boot default",
+		android:     true,
+		activates:   true,
+		setsProfile: true,
+		step:        activatingStep,
+		question:    "Activate this configuration and make it the boot default?",
+		done:        generationDone("Switched to generation %d"),
+	},
+	Boot: {
+		name:        "boot",
+		summary:     "Build and make it the boot default without activating",
+		activates:   true,
+		setsProfile: true,
+		step:        "Adding configuration to the bootloader",
+		question:    "Make this configuration the boot default?",
+		done:        generationDone("Generation %d boots next"),
+	},
+	Test: {
+		name:      "test",
+		summary:   "Build and activate without making it the boot default",
+		activates: true,
+		step:      activatingStep,
+		question:  "Activate this configuration until the next reboot?",
+		done:      fixedDone("Activated until the next reboot"),
+	},
+	Build: {
+		name:        "build",
+		summary:     "Build into ./result without activating",
+		android:     true,
+		linksResult: true,
+	},
+	DryBuild: {
+		name:    "dry-build",
+		summary: "Show what would be built or fetched",
+		dryRun:  true,
+	},
+	DryActivate: {
+		name:      "dry-activate",
+		summary:   "Build and show what activation would change",
+		activates: true,
+		step:      "Showing what activation would change",
+		question:  "Show what activating this configuration would change?",
+		done:      fixedDone("Dry activation finished, nothing was changed"),
+	},
+	BuildVM: {
+		name:        "build-vm",
+		summary:     "Build a QEMU VM of the configuration",
+		output:      outputVM,
+		linksResult: true,
+	},
+	BuildVMWithBootloader: {
+		name:        "build-vm-with-bootloader",
+		summary:     "Build a QEMU VM that boots through the bootloader",
+		output:      outputVMWithBootloader,
+		linksResult: true,
+	},
+}
+
+func (v Verb) spec() verbSpec { return verbSpecs[v] }
+
 func Verbs() []Verb {
-	out := make([]Verb, len(verbNames))
-	for i, v := range verbNames {
-		out[i] = v.verb
+	out := make([]Verb, 0, len(verbSpecs)-1)
+	for v := Switch; int(v) < len(verbSpecs); v++ {
+		out = append(out, v)
 	}
 	return out
 }
 
-func (v Verb) String() string {
-	for _, n := range verbNames {
-		if n.verb == v {
-			return n.name
+func androidVerbs() []string {
+	var names []string
+	for _, v := range Verbs() {
+		if v.spec().android {
+			names = append(names, v.String())
 		}
 	}
-	return fmt.Sprintf("Verb(%d)", int(v))
+	return names
 }
 
-func (v Verb) Activates() bool {
-	switch v {
-	case Switch, Boot, Test, DryActivate:
-		return true
+func (v Verb) String() string { return v.spec().name }
+
+func (v Verb) Summary() string {
+	s := v.spec()
+	if s.android {
+		return s.summary
 	}
-	return false
+	return s.summary + " (NixOS)"
 }
 
-func (v Verb) activationStep() string {
-	switch v {
-	case Boot:
-		return "Adding configuration to the bootloader"
-	case DryActivate:
-		return "Showing what activation would change"
-	}
-	return "Activating configuration"
-}
+func (v Verb) Activates() bool { return v.spec().activates }
 
 func (v Verb) ComparesClosures() bool {
-	return v != DryBuild && !v.buildsVM()
+	s := v.spec()
+	return !s.dryRun && s.output == outputToplevel
 }
 
-func (v Verb) doneMessage(generation int) string {
-	switch v {
-	case Boot:
-		return fmt.Sprintf("Generation %d boots next", generation)
-	case Test:
-		return "Activated until the next reboot"
-	case DryActivate:
-		return "Dry activation finished, nothing was changed"
-	}
-	return fmt.Sprintf("Switched to generation %d", generation)
-}
+func (v Verb) buildsVM() bool { return v.spec().output != outputToplevel }
 
-func (v Verb) confirmQuestion() string {
-	switch v {
-	case Boot:
-		return "Make this configuration the boot default?"
-	case Test:
-		return "Activate this configuration until the next reboot?"
-	case DryActivate:
-		return "Show what activating this configuration would change?"
-	}
-	return "Activate this configuration and make it the boot default?"
-}
-
-func (v Verb) setsProfile() bool {
-	return v == Switch || v == Boot
-}
-
-func (v Verb) linksResult() bool {
-	switch v {
-	case Build, BuildVM, BuildVMWithBootloader:
-		return true
-	}
-	return false
-}
-
-func (v Verb) buildsVM() bool {
-	return v == BuildVM || v == BuildVMWithBootloader
-}
-
-func (v Verb) nixosAttr() string {
-	switch v {
-	case BuildVM:
-		return "config.system.build.vm"
-	case BuildVMWithBootloader:
-		return "config.system.build.vmWithBootLoader"
-	}
-	return "config.system.build.toplevel"
-}
+func (v Verb) nixosAttr() string { return outputAttrs[v.spec().output] }

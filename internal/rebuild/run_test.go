@@ -191,8 +191,8 @@ func TestRunNixOSVerbs(t *testing.T) {
 			if want := "path:/flake#nixosConfigurations.desktop.config.system.build.toplevel"; !slices.Contains(build, want) {
 				t.Errorf("build argv %q lacks %q", build, want)
 			}
-			if slices.Contains(build, "--no-link") == c.verb.linksResult() {
-				t.Errorf("build argv %q links the result: %v", build, !c.verb.linksResult())
+			if slices.Contains(build, "--no-link") == c.verb.spec().linksResult {
+				t.Errorf("build argv %q links the result: %v", build, !c.verb.spec().linksResult)
 			}
 		})
 	}
@@ -360,8 +360,9 @@ func TestRunAndroid(t *testing.T) {
 	h.runner.On(proctest.Reply{Stdout: closureJSON(t, "hello-2.12")}, "--recursive", h.paths.Profile)
 	h.runner.On(proctest.Reply{Stdout: closureJSON(t, "hello-2.13")}, "--recursive", next)
 	h.runner.On(proctest.Reply{Stdout: "Activating home-manager\n", Do: func(proc.Cmd) { h.link(2, next) }}, filepath.Join(next, "activate"))
-	path, err := Run(t.Context(), h.runtime(config.Android), Switch, Options{})
-	if err != nil || path != next {
+	var asked string
+	path, err := Run(t.Context(), h.runtime(config.Android), Switch, Options{Confirm: func(q string) (bool, error) { asked = q; return true, nil }})
+	if err != nil || path != next || asked != androidQuestion {
 		t.Fatalf("Run = %q, %v\n%s", path, err, h.stderr.String())
 	}
 	if got, want := h.steps(), []string{"build", "diff", "diff", "activate"}; !slices.Equal(got, want) {

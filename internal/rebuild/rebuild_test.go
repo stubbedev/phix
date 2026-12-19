@@ -43,6 +43,12 @@ func TestVerbProperties(t *testing.T) {
 	if BuildVM.nixosAttr() != "config.system.build.vm" || Switch.nixosAttr() != "config.system.build.toplevel" {
 		t.Fatal("unexpected attribute paths")
 	}
+	if BuildVMWithBootloader.nixosAttr() != "config.system.build.vmWithBootLoader" || !BuildVM.buildsVM() || BuildVM.ComparesClosures() || DryBuild.ComparesClosures() || !Test.ComparesClosures() {
+		t.Fatal("unexpected build outputs")
+	}
+	if !strings.HasSuffix(Boot.Summary(), " (NixOS)") || strings.Contains(Switch.Summary(), "NixOS") || strings.Contains(Build.Summary(), "NixOS") {
+		t.Fatalf("summaries do not mark the NixOS-only verbs: %q, %q", Boot.Summary(), Switch.Summary())
+	}
 }
 
 func TestBuildSpecArgv(t *testing.T) {
@@ -326,7 +332,7 @@ func TestParseRunRejectsInstallBootloaderOnBuild(t *testing.T) {
 
 func TestAndroidRejectsNixOSOnlyVerbs(t *testing.T) {
 	for _, v := range []Verb{Boot, Test, DryBuild, DryActivate, BuildVM} {
-		if _, err := Run(t.Context(), Runtime{Config: config.Config{Platform: config.Android}}, v, Options{}); err == nil || !strings.Contains(err.Error(), "unavailable on Android") {
+		if _, err := Run(t.Context(), Runtime{Config: config.Config{Platform: config.Android}}, v, Options{}); err == nil || !strings.HasSuffix(err.Error(), "unavailable on Android; supported rebuild verbs: switch, build") {
 			t.Errorf("Run(android, %s) = %v", v, err)
 		}
 	}

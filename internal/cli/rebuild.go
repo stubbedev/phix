@@ -24,28 +24,6 @@ import (
 	"github.com/stubbedev/phix/internal/usage"
 )
 
-func verbSummary(v rebuild.Verb) string {
-	switch v {
-	case rebuild.Switch:
-		return "Build, show the closure diff, activate and make it the boot default"
-	case rebuild.Boot:
-		return "Build and make it the boot default without activating (NixOS)"
-	case rebuild.Test:
-		return "Build and activate without making it the boot default (NixOS)"
-	case rebuild.Build:
-		return "Build into ./result without activating"
-	case rebuild.DryBuild:
-		return "Show what would be built or fetched (NixOS)"
-	case rebuild.DryActivate:
-		return "Build and show what activation would change (NixOS)"
-	case rebuild.BuildVM:
-		return "Build a QEMU VM of the configuration (NixOS)"
-	case rebuild.BuildVMWithBootloader:
-		return "Build a QEMU VM that boots through the bootloader (NixOS)"
-	}
-	return v.String()
-}
-
 type rebuildFlags struct {
 	nix               *nixFlags
 	installBootloader bool
@@ -117,7 +95,7 @@ func (a *App) confirm(question string) (bool, error) {
 func (a *App) rebuildCmd(v rebuild.Verb) (*cobra.Command, error) {
 	cmd := &cobra.Command{
 		Use:     v.String() + " [flags] [-- nix build args]",
-		Short:   verbSummary(v),
+		Short:   v.Summary(),
 		GroupID: groupRebuild,
 	}
 	flags, err := addRebuildFlags(cmd, v)

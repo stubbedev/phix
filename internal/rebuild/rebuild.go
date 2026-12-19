@@ -28,6 +28,8 @@ const (
 	SystemProfile = "/nix/var/nix/profiles/system"
 	DroidProfile  = "/nix/var/nix/profiles/nix-on-droid"
 	currentSystem = "/run/current-system"
+
+	androidQuestion = "Activate this configuration?"
 )
 
 type Runtime struct {
@@ -111,15 +113,16 @@ func Run(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) 
 }
 
 func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
+	spec := v.spec()
 	installable := fmt.Sprintf("%s#nixosConfigurations.%s.%s", rt.Config.FlakeRef(), rt.Config.Attr, v.nixosAttr())
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Build, "Building NixOS configuration %s", rt.Console.ErrStyle.Paint(rt.Config.Attr, ui.Bold))
 	path, err := nixBuild(ctx, rt, buildSpec{
 		installable: installable,
-		linkResult:  v.linksResult(),
-		dryRun:      v == DryBuild,
+		linkResult:  spec.linksResult,
+		dryRun:      spec.dryRun,
 		extra:       opts.Extra,
 	})
-	if err != nil || v == DryBuild {
+	if err != nil || spec.dryRun {
 		return "", err
 	}
 	if v.buildsVM() {
@@ -135,21 +138,21 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 			return "", err
 		}
 	}
-	if v.Activates() {
-		if err := confirm(opts, v.confirmQuestion()); err != nil {
+	if spec.activates {
+		if err := confirm(opts, spec.question); err != nil {
 			return "", err
 		}
 	}
-	if v.setsProfile() {
+	if spec.setsProfile {
 		if err := setProfile(ctx, rt, path); err != nil {
 			return "", err
 		}
 	}
-	if !v.Activates() {
+	if !spec.activates {
 		printResult(rt.Console, "The new configuration is", path)
 		return path, nil
 	}
-	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", v.activationStep())
+	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
 	if err := switchToConfiguration(ctx, rt, path, v.String(), opts.InstallBootloader, opts.Verbose); err != nil {
 		return "", err
 	}
@@ -157,48 +160,50 @@ func runNixOS(ctx context.Context, rt Runtime, v Verb, opts Options) (string, er
 }
 
 func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
-	if v != Switch && v != Build {
-		return "", fmt.Errorf("%s: unavailable on Android; supported rebuild verbs: %s, %s", v, Switch, Build)
+	spec := v.spec()
+	if !spec.android {
+		return "", fmt.Errorf("%s: unavailable on Android; supported rebuild verbs: %s", v, strings.Join(androidVerbs(), ", "))
 	}
 	installable := fmt.Sprintf("%s#nixOnDroidConfigurations.%s.activationPackage", rt.Config.FlakeRef(), rt.Config.Attr)
 	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Build, "Building nix-on-droid configuration %s", rt.Console.ErrStyle.Paint(rt.Config.Attr, ui.Bold))
 	path, err := nixBuild(ctx, rt, buildSpec{
 		installable: installable,
-		linkResult:  v == Build,
+		linkResult:  spec.linksResult,
 		impure:      true,
 		extra:       opts.Extra,
 	})
 	if err != nil {
 		return "", err
 	}
-	if v == Switch {
+	if spec.activates {
 		if err := diffClosures(ctx, rt, rt.Paths.Profile, path, opts.Diff); err != nil {
 			return "", err
 		}
-		if err := confirm(opts, "Activate this configuration?"); err != nil {
+		if err := confirm(opts, androidQuestion); err != nil {
 			return "", err
 		}
-		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "Activating configuration")
+		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
 		activate := proc.Cmd{Argv: []string{filepath.Join(path, "activate")}, Stdin: rt.Console.Stdin}
 		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, ui.Verbosity(activationFormat(), opts.Verbose)); err != nil {
 			return "", err
 		}
-		return path, printActivated(rt.Console, Switch, rt.Paths.Profile)
+		return path, printActivated(rt.Console, v, rt.Paths.Profile)
 	}
 	printResult(rt.Console, "The new configuration is", path)
 	return path, nil
 }
 
 func printActivated(c ui.Console, v Verb, profile string) error {
-	if !v.setsProfile() {
-		c.Log().Done("%s", v.doneMessage(0))
+	spec := v.spec()
+	if !spec.setsProfile {
+		c.Log().Done("%s", spec.done(0))
 		return nil
 	}
 	id, err := currentGeneration(profile)
 	if err != nil {
 		return err
 	}
-	c.Log().Done("%s", v.doneMessage(id))
+	c.Log().Done("%s", spec.done(id))
 	return nil
 }
 
@@ -365,7 +370,7 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 	if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable); err != nil {
 		return err
 	}
-	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", Switch.activationStep())
+	rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", Switch.spec().step)
 	if err := switchToConfiguration(ctx, rt, profile, Switch.String(), false, false); err != nil {
 		return err
 	}
