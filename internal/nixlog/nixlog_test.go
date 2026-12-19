@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,14 +38,15 @@ func render(t *testing.T, fixture string, cfg Config) string {
 }
 
 func TestParse(t *testing.T) {
-	ev, ok, err := Parse([]byte(`@nix {"action":"start","fields":["/nix/store/lbn72v74by31g9w4dxxmw5ac1yklq6z6-hello-1.0.drv","",1,1],"id":7,"level":3,"parent":2,"text":"building","type":105}`))
+	var d decoder
+	ev, ok, err := d.decode([]byte(`@nix {"action":"start","fields":["/nix/store/lbn72v74by31g9w4dxxmw5ac1yklq6z6-hello-1.0.drv","",1,1],"id":7,"level":3,"parent":2,"text":"building","type":105}`))
 	if err != nil || !ok {
 		t.Fatalf("Parse: ok=%v err=%v", ok, err)
 	}
 	if ev.Action != ActionStart || ev.ID != 7 || ev.Parent != 2 || ActivityType(ev.Type) != ActivityBuild || ev.Level != LevelInfo {
 		t.Fatalf("unexpected event %+v", ev)
 	}
-	if s, ok := ev.StringField(0); !ok || !strings.HasSuffix(s, "-hello-1.0.drv") {
+	if s, ok := ev.StringField(0); !ok || !bytes.HasSuffix(s, []byte("-hello-1.0.drv")) {
 		t.Fatalf("StringField(0) = %q, %v", s, ok)
 	}
 	if n, ok := ev.IntField(2); !ok || n != 1 {
@@ -57,13 +59,13 @@ func TestParse(t *testing.T) {
 		t.Fatal("StringField out of range succeeded")
 	}
 
-	if _, ok, err := Parse([]byte("warning: plain line")); ok || err != nil {
+	if _, ok, err := d.decode([]byte("warning: plain line")); ok || err != nil {
 		t.Fatalf("plain line: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := Parse([]byte(`@nix {"action":"bogus"}`)); !ok || err == nil {
+	if _, ok, err := d.decode([]byte(`@nix {"action":"bogus"}`)); !ok || err == nil {
 		t.Fatalf("unknown action: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := Parse([]byte(`@nix {not json`)); !ok || err == nil {
+	if _, ok, err := d.decode([]byte(`@nix {not json`)); !ok || err == nil {
 		t.Fatalf("malformed: ok=%v err=%v", ok, err)
 	}
 }
@@ -110,11 +112,11 @@ func TestLiveFetch(t *testing.T) {
 	if strings.Contains(out, "copying path") || strings.Contains(out, "will be fetched") {
 		t.Fatalf("live output prints what the frame shows:\n%q", out)
 	}
-	if !strings.HasPrefix(out, syncStart+hideCursor) || !strings.HasSuffix(out, showCursor+syncEnd) {
+	if !strings.HasPrefix(out, ui.SyncStart+ui.HideCursor) || !strings.HasSuffix(out, ui.ShowCursor+ui.SyncEnd) {
 		t.Fatalf("live output does not hide and restore the cursor:\n%q", out)
 	}
 	ic := ui.Unicode
-	summary := ic.With(ic.Done, "Finished at 12:00:00 after 0s: fetched 1 (10.52 KiB from cache.nixos.org)") + clearLine + "\n"
+	summary := ic.With(ic.Done, "Finished at 12:00:00 after 0s: fetched 1 (10.52 KiB from cache.nixos.org)") + ui.ClearLine + "\n"
 	frames, _, ok := strings.Cut(out, summary)
 	if !ok {
 		t.Fatalf("no final summary:\n%q", out)
@@ -194,8 +196,8 @@ func TestLiveFrameDrawsWhileStreaming(t *testing.T) {
 	summary := ic.With(ic.Done, "Finished at")
 	out.waitFor(t, summary)
 	final := out.buf.String()
-	final = final[strings.LastIndex(final, syncStart):]
-	if !strings.HasPrefix(final, syncStart+"\r") || strings.Index(final, clearToEnd) < strings.Index(final, summary) {
+	final = final[strings.LastIndex(final, ui.SyncStart):]
+	if !strings.HasPrefix(final, ui.SyncStart+"\r") || strings.Index(final, ui.ClearToEnd) < strings.Index(final, summary) {
 		t.Fatalf("frame wiped before the summary replaced it: %q", final)
 	}
 }
@@ -203,10 +205,10 @@ func TestLiveFrameDrawsWhileStreaming(t *testing.T) {
 func TestLiveFailure(t *testing.T) {
 	out := render(t, "fail.jsonl", Config{Width: 80, Height: 20})
 	ic := ui.Unicode
-	want := ic.With(ic.Failed, "1 failed build(s) after 0s") + clearLine + "\n" +
-		"╰─ " + ic.With(ic.Failed, "hm-fail-1794938919") + ": builder failed with exit code 3" + clearLine + "\n" +
-		"   │ about to fail" + clearLine + "\n" +
-		"   full log: nix log /nix/store/difkgyrh68ns4bwylg87b52621cjvg5j-hm-fail-1794938919.drv" + clearLine + "\n"
+	want := ic.With(ic.Failed, "1 failed build(s) after 0s") + ui.ClearLine + "\n" +
+		"╰─ " + ic.With(ic.Failed, "hm-fail-1794938919") + ": builder failed with exit code 3" + ui.ClearLine + "\n" +
+		"   │ about to fail" + ui.ClearLine + "\n" +
+		"   full log: nix log /nix/store/difkgyrh68ns4bwylg87b52621cjvg5j-hm-fail-1794938919.drv" + ui.ClearLine + "\n"
 	if !strings.Contains(out, want) {
 		t.Fatalf("failure not grouped:\n%s\nwant:\n%s", out, want)
 	}
@@ -245,16 +247,17 @@ type replay struct {
 	t     *testing.T
 	state *State
 	now   time.Time
+	dec   decoder
 }
 
 func (r *replay) apply(lines ...string) {
 	r.t.Helper()
 	for _, line := range lines {
-		ev, _, err := Parse([]byte(line))
+		ev, _, err := r.dec.decode([]byte(line))
 		if err != nil {
 			r.t.Fatal(err)
 		}
-		if _, err := r.state.Apply(ev, r.now); err != nil {
+		if _, err := r.state.Apply(ev, r.now, nil); err != nil {
 			r.t.Fatal(err)
 		}
 	}
@@ -373,7 +376,7 @@ func TestResizeRewindsReflowedFrame(t *testing.T) {
 	r.resize(ui.Size{Width: 20, Height: 20})
 	r.redraw()
 	r.flush()
-	if want := syncStart + "\r\x1b[" + strconv.Itoa(rows-1) + "A"; !strings.HasPrefix(out.String(), want) {
+	if want := ui.SyncStart + "\r" + ui.CSI + strconv.Itoa(rows-1) + cursorUp; !strings.HasPrefix(out.String(), want) {
 		t.Fatalf("redraw after resize = %q, want prefix %q", out.String(), want)
 	}
 	for _, w := range r.widths {
@@ -395,7 +398,7 @@ func TestRedrawOverwritesInPlace(t *testing.T) {
 	r.redraw()
 	r.flush()
 	lines := r.state.Frame(r.cfg.view(), now)
-	want := syncStart + "\r\x1b[" + strconv.Itoa(len(lines)-1) + "A" + strings.Join(lines, clearLine+"\n") + clearLine + clearToEnd + syncEnd
+	want := ui.SyncStart + "\r" + ui.CSI + strconv.Itoa(len(lines)-1) + cursorUp + strings.Join(lines, ui.ClearLine+"\n") + ui.ClearLine + ui.ClearToEnd + ui.SyncEnd
 	if out.String() != want {
 		t.Fatalf("redraw = %q, want %q", out.String(), want)
 	}
@@ -407,7 +410,7 @@ func TestPrintedLineKeepsFullWidthCharacter(t *testing.T) {
 	r.print(strings.Repeat("x", 10))
 	r.print("short")
 	r.flush()
-	want := syncStart + strings.Repeat("x", 10) + "\n" + "short" + clearLine + "\n" + syncEnd
+	want := ui.SyncStart + strings.Repeat("x", 10) + "\n" + "short" + ui.ClearLine + "\n" + ui.SyncEnd
 	if out.String() != want {
 		t.Fatalf("printed = %q, want %q", out.String(), want)
 	}
@@ -617,5 +620,122 @@ func TestStreamedDownloadIsEstimatedFromUnpack(t *testing.T) {
 	)
 	if got := r.state.Downloads().Done; got != 61*mib {
 		t.Fatalf("finished download = %d, want the reported %d", got, 61*mib)
+	}
+}
+
+func TestDecodeEvent(t *testing.T) {
+	type want struct {
+		action Action
+		id     uint64
+		level  Level
+		typ    int
+		text   string
+		msg    string
+		fields []any
+	}
+	cases := []struct {
+		name string
+		json string
+		want want
+	}{
+		{
+			"escapes", `{"action":"msg","level":1,"msg":"\u001b[35;1mwarning:\u001b[0m \"q\" \\ \/ \n\t\b\f\r é \ud83d\ude00"}`,
+			want{action: ActionMsg, level: 1, msg: "\x1b[35;1mwarning:\x1b[0m \"q\" \\ / \n\t\b\f\r é 😀"},
+		},
+		{"lone surrogates", `{"action":"msg","msg":"\ud800x\udc00\ud800\u0041"}`, want{action: ActionMsg, msg: "\ufffdx\ufffd\ufffdA"}},
+		{
+			"unknown members", `{"action":"msg","level":0,"msg":"m","raw_msg":"r\"","trace":[{"pos":{"line":1,"file":null}},[true,false,-1.5e-3]],"line":3}`,
+			want{action: ActionMsg, msg: "m"},
+		},
+		{
+			"mixed fields", `{"action":"result","id":1,"type":105,"fields":[1,-2,3.5,"s",true,null,[1],{"a":1},9223372036854775807,-9223372036854775808,9223372036854775808,1e3,0]}`,
+			want{action: ActionResult, id: 1, typ: 105, fields: []any{int64(1), int64(-2), nil, "s", nil, nil, nil, nil, int64(9223372036854775807), int64(-9223372036854775808), nil, nil, int64(0)}},
+		},
+		{"null members", `{"action":"start","id":4,"text":null,"fields":null,"type":0}`, want{action: ActionStart, id: 4}},
+		{"whitespace", " {\t\"action\" : \"stop\" ,\r\n \"id\" : 5 } ", want{action: ActionStop, id: 5}},
+		{"escaped key", `{"\u0061ction":"stop","id":5}`, want{action: ActionStop, id: 5}},
+		{
+			"text", `{"action":"start","id":7,"level":3,"text":"building","type":105,"fields":["/nix/store/x.drv","",1,1]}`,
+			want{action: ActionStart, id: 7, level: 3, typ: 105, text: "building", fields: []any{"/nix/store/x.drv", "", int64(1), int64(1)}},
+		},
+	}
+	var d decoder
+	for _, c := range cases {
+		ev, ok, err := d.decode([]byte(linePrefix + c.json))
+		if !ok || err != nil {
+			t.Errorf("%s: ok=%v err=%v", c.name, ok, err)
+			continue
+		}
+		var fields []any
+		for i := range ev.fields {
+			if s, ok := ev.StringField(i); ok {
+				fields = append(fields, string(s))
+				continue
+			}
+			if n, ok := ev.IntField(i); ok {
+				fields = append(fields, n)
+				continue
+			}
+			fields = append(fields, nil)
+		}
+		got := want{action: ev.Action, id: ev.ID, level: ev.Level, typ: ev.Type, text: string(ev.Text), msg: string(ev.Msg), fields: fields}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\n got %+v\nwant %+v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestDecodeRejectsMalformedEvents(t *testing.T) {
+	var d decoder
+	for _, bad := range []string{
+		``,
+		`{`,
+		`[1]`,
+		`{"action":"stop"`,
+		`{"action":"stop"} x`,
+		`{"action":stop}`,
+		`{"action":"stop",}`,
+		`{"action":"stop" "id":1}`,
+		`{"action":"nope"}`,
+		`{"id":1}`,
+		`{"action":"stop","id":-1}`,
+		`{"action":"stop","id":1.5}`,
+		`{"action":"stop","level":01}`,
+		`{"action":"stop","level":-}`,
+		`{"action":"stop","level":1.}`,
+		`{"action":"stop","level":1e}`,
+		`{"action":"stop","msg":"\x"}`,
+		`{"action":"stop","msg":"\u12"}`,
+		`{"action":"stop","msg":"\u12g4"}`,
+		`{"action":"stop","msg":"open`,
+		`{"action":"stop","fields":[1,]}`,
+		`{"action":"stop","fields":[1 2]}`,
+		`{"action":"stop","extra":nul}`,
+		`{"action":"stop","extra":{"a" 1}}`,
+	} {
+		if _, ok, err := d.decode([]byte(linePrefix + bad)); !ok || err == nil {
+			t.Errorf("decode(%q) = ok %v, err %v; want an error", bad, ok, err)
+		}
+	}
+}
+
+type countingWriter struct{ writes int }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return len(p), nil
+}
+
+func TestPlainOutputIsWrittenOncePerRead(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "build.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w countingWriter
+	if err := NewRenderer(&w, Config{BuildLogs: true}).Consume(bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("plain output took %d writes for one read, want 1", w.writes)
 	}
 }

@@ -1,6 +1,7 @@
 package nixlog
 
 import (
+	"bytes"
 	"cmp"
 	"regexp"
 	"slices"
@@ -30,6 +31,7 @@ const (
 	Done
 	Failed
 	Cancelled
+	statusCount
 )
 
 type Derivation struct {
@@ -103,6 +105,7 @@ const (
 	PhaseNone Phase = iota
 	PhaseQuerying
 	PhaseEvaluating
+	phaseCount
 )
 
 func (p Phase) String() string {
@@ -123,13 +126,17 @@ var phasePrefixes = []struct {
 	{"querying info about missing paths", PhaseQuerying},
 }
 
-func phaseOf(text string) Phase {
+func phaseOf(text []byte) Phase {
 	for _, p := range phasePrefixes {
-		if strings.HasPrefix(text, p.prefix) {
+		if hasPrefix(text, p.prefix) {
 			return p.phase
 		}
 	}
 	return PhaseNone
+}
+
+func hasPrefix(b []byte, prefix string) bool {
+	return len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix
 }
 
 type Line struct {
@@ -137,11 +144,13 @@ type Line struct {
 	Text   string
 }
 
+const linePrefixMark = ">"
+
 func (l Line) String() string {
 	if l.Prefix == "" {
 		return l.Text
 	}
-	return l.Prefix + "> " + l.Text
+	return l.Prefix + linePrefixMark + " " + l.Text
 }
 
 type activity struct {
@@ -171,10 +180,64 @@ const (
 	planFetch
 )
 
+const (
+	planItemPrefix  = "  " + storepath.Dir
+	planCountPrefix = "these "
+	buildPlanOne    = "this derivation will be built:"
+	buildPlanMany   = " derivations will be built:"
+	fetchPlanOne    = "this path will be fetched"
+	fetchPlanMany   = " paths will be fetched"
+	uriSchemeSep    = "://"
+)
+
+func planOf(text string) planKind {
+	switch {
+	case text == buildPlanOne:
+		return planBuild
+	case strings.HasPrefix(text, fetchPlanOne):
+		return planFetch
+	}
+	rest, ok := strings.CutPrefix(text, planCountPrefix)
+	if !ok {
+		return planNone
+	}
+	digits := 0
+	for digits < len(rest) && storepath.IsDigit(rest[digits]) {
+		digits++
+	}
+	switch rest = rest[digits:]; {
+	case digits == 0:
+		return planNone
+	case rest == buildPlanMany:
+		return planBuild
+	case strings.HasPrefix(rest, fetchPlanMany):
+		return planFetch
+	}
+	return planNone
+}
+
+var failureMarkers = [...]string{"Cannot build '", "builder for '"}
+
+func failedDrv(text string) (string, bool) {
+	first, drv := len(text), ""
+	for _, marker := range failureMarkers {
+		for offset := 0; offset < first; {
+			i := strings.Index(text[offset:], marker)
+			if i < 0 || offset+i >= first {
+				break
+			}
+			rest := text[offset+i+len(marker):]
+			if end := strings.IndexByte(rest, '\''); end >= 0 && storepath.IsDrv(rest[:end]) {
+				first, drv = offset+i, rest[:end]
+				break
+			}
+			offset += i + len(marker)
+		}
+	}
+	return drv, drv != ""
+}
+
 var (
-	buildPlanHeader = regexp.MustCompile(`^(?:these \d+ derivations|this derivation) will be built:$`)
-	fetchPlanHeader = regexp.MustCompile(`^(?:these \d+ paths|this path) will be fetched`)
-	failedBuild     = regexp.MustCompile(`(?:Cannot build|builder for) '(/nix/store/[^']+\.drv)'`)
 	failureReason   = regexp.MustCompile(`(?m)^\s*Reason: (.*?)\.?$`)
 	dependencyCause = regexp.MustCompile(`^\d+ dependenc(?:y|ies) failed$`)
 	failureLogLine  = regexp.MustCompile(`(?m)^\s*> ?(.*)$`)
@@ -188,84 +251,110 @@ type Options struct {
 }
 
 type State struct {
-	opts       Options
-	started    time.Time
-	activities map[uint64]*activity
-	drvs       map[string]*Derivation
-	consumers  map[string][]string
-	transfers  map[uint64]*Transfer
-	measured   map[string]time.Duration
-	expected   map[expectation]int64
-	nars       map[uint64]*nar
-	fetched    map[string]int64
-	phases     map[Phase]int
-	rate       throughput
-	plan       planKind
-	Copies     Progress
+	opts             Options
+	started          time.Time
+	activities       map[uint64]activity
+	drvs             map[string]*Derivation
+	live             map[*Derivation]struct{}
+	consumers        map[string][]string
+	transfers        map[uint64]*Transfer
+	measured         map[string]time.Duration
+	expected         map[expectation]int64
+	nars             map[uint64]*nar
+	fetched          map[string]int64
+	interned         map[string]string
+	statuses         [statusCount]int64
+	phases           [phaseCount]int
+	fetchedBytes     int64
+	expectedDownload int64
+	expectedUnpack   int64
+	rate             throughput
+	plan             planKind
+	Copies           Progress
 }
 
 func NewState(opts Options, started time.Time) *State {
 	return &State{
 		opts:       opts,
 		started:    started,
-		activities: make(map[uint64]*activity),
+		activities: make(map[uint64]activity),
 		drvs:       make(map[string]*Derivation),
+		live:       make(map[*Derivation]struct{}),
 		consumers:  make(map[string][]string),
 		transfers:  make(map[uint64]*Transfer),
 		measured:   make(map[string]time.Duration),
 		expected:   make(map[expectation]int64),
 		nars:       make(map[uint64]*nar),
 		fetched:    make(map[string]int64),
-		phases:     make(map[Phase]int),
+		interned:   make(map[string]string),
 	}
 }
 
-func (s *State) Apply(e Event, now time.Time) ([]Line, error) {
+func (s *State) Apply(e Event, now time.Time, out []Line) ([]Line, error) {
 	switch e.Action {
 	case ActionStart:
-		return s.start(e, now)
+		return s.start(e, now, out)
 	case ActionStop:
 		s.stop(e.ID, now)
 	case ActionResult:
-		return s.result(e, now), nil
+		return s.result(e, now, out), nil
 	case ActionMsg:
-		return s.msg(e)
+		return s.msg(e, out)
 	}
-	return nil, nil
+	return out, nil
 }
 
-func (s *State) msg(e Event) ([]Line, error) {
-	text := ui.Strip(e.Msg)
-	if m := failedBuild.FindStringSubmatch(text); m != nil {
-		if d, ok := s.drvs[m[1]]; ok {
+func (s *State) intern(b []byte) string {
+	if v, ok := s.interned[string(b)]; ok {
+		return v
+	}
+	v := string(b)
+	s.interned[v] = v
+	return v
+}
+
+func (s *State) setStatus(d *Derivation, status Status) {
+	s.statuses[d.Status]--
+	s.statuses[status]++
+	d.Status = status
+	if status == Running || status == Failed {
+		s.live[d] = struct{}{}
+		return
+	}
+	delete(s.live, d)
+}
+
+func (s *State) msg(e Event, out []Line) ([]Line, error) {
+	raw := string(e.Msg)
+	text := ui.Strip(raw)
+	if drvPath, ok := failedDrv(text); ok {
+		if d, ok := s.drvs[drvPath]; ok {
 			s.recordFailure(d, text)
 			if s.opts.Live {
-				return nil, nil
+				return out, nil
 			}
 		}
 	}
+	line := Line{Text: raw}
 	if e.Level > LevelInfo {
-		return []Line{{Text: e.Msg}}, nil
+		return append(out, line), nil
 	}
-	switch {
-	case buildPlanHeader.MatchString(text):
-		s.plan = planBuild
-	case fetchPlanHeader.MatchString(text):
-		s.plan = planFetch
-	case s.plan != planNone && strings.HasPrefix(text, "  /nix/store/"):
+	if plan := planOf(text); plan != planNone {
+		s.plan = plan
+	} else if s.plan != planNone && strings.HasPrefix(text, planItemPrefix) {
 		if s.plan == planBuild {
 			if _, err := s.derivation(strings.TrimSpace(text)); err != nil {
-				return nil, err
+				return out, err
 			}
 		}
-	default:
+	} else {
 		s.plan = planNone
-		return []Line{{Text: e.Msg}}, nil
+		return append(out, line), nil
 	}
 	if s.opts.Live {
-		return nil, nil
+		return out, nil
 	}
-	return []Line{{Text: e.Msg}}, nil
+	return append(out, line), nil
 }
 
 func (s *State) recordFailure(d *Derivation, text string) {
@@ -274,14 +363,21 @@ func (s *State) recordFailure(d *Derivation, text string) {
 		reason = m[1]
 	}
 	if dependencyCause.MatchString(reason) {
-		d.Status = Cancelled
+		s.setStatus(d, Cancelled)
 		return
 	}
-	d.Status = Failed
+	s.setStatus(d, Failed)
 	d.Failure = Failure{Reason: reason}
 	for _, m := range failureLogLine.FindAllStringSubmatch(text, -1) {
 		d.Failure.Log = append(d.Failure.Log, m[1])
 	}
+}
+
+func (s *State) derivationOf(drvPath []byte) (*Derivation, error) {
+	if d, ok := s.drvs[string(drvPath)]; ok {
+		return d, nil
+	}
+	return s.derivation(string(drvPath))
 }
 
 func (s *State) derivation(drvPath string) (*Derivation, error) {
@@ -298,10 +394,10 @@ func (s *State) derivation(drvPath string) (*Derivation, error) {
 	d := &Derivation{
 		Path:     drvPath,
 		Name:     storepath.Name(drvPath),
-		Status:   Planned,
 		Estimate: s.opts.Estimates[storepath.Package(drvPath)],
 		inputs:   inputs,
 	}
+	s.setStatus(d, Planned)
 	s.drvs[drvPath] = d
 	for _, in := range inputs {
 		s.consumers[in] = append(s.consumers[in], drvPath)
@@ -309,35 +405,37 @@ func (s *State) derivation(drvPath string) (*Derivation, error) {
 	return d, nil
 }
 
-func (s *State) start(e Event, now time.Time) ([]Line, error) {
+func (s *State) start(e Event, now time.Time, out []Line) ([]Line, error) {
 	typ := ActivityType(e.Type)
-	a := &activity{typ: typ, parent: e.Parent, name: activityName(e), phase: phaseOf(e.Text)}
-	s.activities[e.ID] = a
-	if a.phase != PhaseNone {
-		s.phases[a.phase]++
-	}
+	a := activity{typ: typ, parent: e.Parent, phase: phaseOf(e.Text)}
+	s.phases[a.phase]++
 	switch typ {
 	case ActivityBuild:
 		drvPath, _ := e.StringField(0)
-		d, err := s.derivation(drvPath)
+		d, err := s.derivationOf(drvPath)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		a.drv = drvPath
-		d.Status, d.Start, d.Phase = Running, now, ""
+		a.drv, a.name = d.Path, d.Name
+		s.setStatus(d, Running)
+		d.Start, d.Phase = now, ""
+	case ActivityPostBuildHook:
+		a.name = activityName(e)
 	case ActivityCopyPath:
+		a.name = activityName(e)
 		from, _ := e.StringField(1)
-		s.transfers[e.ID] = &Transfer{Name: a.name, Substituter: substituterName(from), Start: now}
+		s.transfers[e.ID] = &Transfer{Name: a.name, Substituter: s.intern(substituterName(from)), Start: now}
 	case ActivityFileTransfer:
 		if t, id := s.transferOf(a); t != nil {
 			t.downloading++
 			s.nars[e.ID] = &nar{transfer: id, substituter: t.Substituter}
 		}
 	}
-	if s.opts.Live || e.Text == "" || e.Level > LevelInfo {
-		return nil, nil
+	s.activities[e.ID] = a
+	if s.opts.Live || len(e.Text) == 0 || e.Level > LevelInfo {
+		return out, nil
 	}
-	return []Line{{Text: e.Text}}, nil
+	return append(out, Line{Text: string(e.Text)}), nil
 }
 
 func (s *State) stop(id uint64, now time.Time) {
@@ -347,11 +445,10 @@ func (s *State) stop(id uint64, now time.Time) {
 	}
 	delete(s.activities, id)
 	delete(s.transfers, id)
-	if a.phase != PhaseNone {
-		s.phases[a.phase]--
-	}
+	s.phases[a.phase]--
 	if n, ok := s.nars[id]; ok {
 		s.fetched[n.substituter] += n.bytes
+		s.fetchedBytes += n.bytes
 		delete(s.nars, id)
 		if t, ok := s.transfers[n.transfer]; ok {
 			t.downloading--
@@ -361,15 +458,15 @@ func (s *State) stop(id uint64, now time.Time) {
 		return
 	}
 	if d := s.drvs[a.drv]; d.Status == Running {
-		d.Status = Done
+		s.setStatus(d, Done)
 		s.measured[storepath.Package(d.Path)] = now.Sub(d.Start)
 	}
 }
 
-func (s *State) result(e Event, now time.Time) []Line {
+func (s *State) result(e Event, now time.Time, out []Line) []Line {
 	a, ok := s.activities[e.ID]
 	if !ok {
-		return nil
+		return out
 	}
 	switch ResultType(e.Type) {
 	case ResultProgress:
@@ -378,23 +475,34 @@ func (s *State) result(e Event, now time.Time) []Line {
 		typ, okType := e.IntField(0)
 		n, okN := e.IntField(1)
 		if okType && okN {
-			s.expected[expectation{activity: e.ID, typ: ActivityType(typ)}] = n
+			s.expect(expectation{activity: e.ID, typ: ActivityType(typ)}, n)
 		}
 	case ResultSetPhase:
 		if phase, ok := e.StringField(0); ok && a.drv != "" {
-			s.drvs[a.drv].Phase = phase
+			s.drvs[a.drv].Phase = s.intern(phase)
 		}
 	case ResultBuildLogLine, ResultPostBuildLogLine:
 		line, ok := e.StringField(0)
 		if !ok || !s.opts.BuildLogs {
-			return nil
+			return out
 		}
-		return []Line{{Prefix: a.name, Text: line}}
+		return append(out, Line{Prefix: a.name, Text: string(line)})
 	}
-	return nil
+	return out
 }
 
-func (s *State) progress(e Event, a *activity, now time.Time) {
+func (s *State) expect(k expectation, n int64) {
+	delta := n - s.expected[k]
+	s.expected[k] = n
+	switch k.typ {
+	case ActivityFileTransfer:
+		s.expectedDownload += delta
+	case ActivityCopyPath:
+		s.expectedUnpack += delta
+	}
+}
+
+func (s *State) progress(e Event, a activity, now time.Time) {
 	p := Progress{}
 	p.Done, _ = e.IntField(0)
 	p.Expected, _ = e.IntField(1)
@@ -424,7 +532,7 @@ func (s *State) progress(e Event, a *activity, now time.Time) {
 	}
 }
 
-func (s *State) transferOf(a *activity) (*Transfer, uint64) {
+func (s *State) transferOf(a activity) (*Transfer, uint64) {
 	for id := a.parent; id != 0; {
 		if t, ok := s.transfers[id]; ok {
 			return t, id
@@ -441,38 +549,19 @@ func (s *State) transferOf(a *activity) (*Transfer, uint64) {
 func (s *State) Measured() map[string]time.Duration { return s.measured }
 
 func (s *State) Builds() BuildCounts {
-	var c BuildCounts
-	for _, d := range s.drvs {
-		switch d.Status {
-		case Running:
-			c.Running++
-		case Done:
-			c.Done++
-		case Failed:
-			c.Failed++
-		case Planned:
-			c.Planned++
-		}
+	return BuildCounts{
+		Running: s.statuses[Running],
+		Done:    s.statuses[Done],
+		Failed:  s.statuses[Failed],
+		Planned: s.statuses[Planned],
 	}
-	return c
 }
 
 func (s *State) Downloads() Downloads {
-	var d Downloads
-	for _, n := range s.fetched {
-		d.Done += n
-	}
+	d := Downloads{Done: s.fetchedBytes, Expected: s.expectedDownload, Unpacked: s.expectedUnpack}
 	for _, t := range s.transfers {
 		if t.downloading > 0 {
 			d.Done += t.Downloaded()
-		}
-	}
-	for k, n := range s.expected {
-		switch k.typ {
-		case ActivityFileTransfer:
-			d.Expected += n
-		case ActivityCopyPath:
-			d.Unpacked += n
 		}
 	}
 	return d
@@ -501,7 +590,7 @@ func (s *State) Fetched() []SubstituterBytes {
 }
 
 func (s *State) Phase() Phase {
-	for p := PhaseEvaluating; p > PhaseNone; p-- {
+	for p := phaseCount - 1; p > PhaseNone; p-- {
 		if s.phases[p] > 0 {
 			return p
 		}
@@ -509,11 +598,11 @@ func (s *State) Phase() Phase {
 	return PhaseNone
 }
 
-func substituterName(uri string) string {
-	if _, rest, ok := strings.Cut(uri, "://"); ok {
+func substituterName(uri []byte) []byte {
+	if _, rest, ok := bytes.Cut(uri, []byte(uriSchemeSep)); ok {
 		uri = rest
 	}
-	return strings.TrimSuffix(uri, "/")
+	return bytes.TrimSuffix(uri, []byte("/"))
 }
 
 func activityName(e Event) string {
@@ -521,5 +610,5 @@ func activityName(e Event) string {
 	if !ok {
 		return ""
 	}
-	return storepath.Name(p)
+	return storepath.Name(string(p))
 }

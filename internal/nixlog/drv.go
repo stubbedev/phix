@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+
+	"github.com/stubbedev/phix/internal/storepath"
 )
 
 const derivePrefix = "Derive("
 
 func ReadInputDrvs(drvPath string) ([]string, error) {
-	data, err := os.ReadFile(drvPath)
+	if !storepath.IsDrv(drvPath) {
+		return nil, fmt.Errorf("reading derivation %q: not a store derivation path", drvPath)
+	}
+	data, err := os.ReadFile(drvPath) //nolint:gosec
 	if err != nil {
 		return nil, fmt.Errorf("reading derivation %s: %w", drvPath, err)
 	}

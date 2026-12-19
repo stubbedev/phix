@@ -6,22 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/stubbedev/phix/internal/ui"
 )
 
 const (
-	frameInterval = 100 * time.Millisecond
-	drainLimit    = 256
-	hideCursor    = "\x1b[?25l"
-	showCursor    = "\x1b[?25h"
-	clearToEnd    = "\x1b[J"
-	clearLine     = "\x1b[K"
-	syncStart     = "\x1b[?2026h"
-	syncEnd       = "\x1b[?2026l"
+	frameInterval   = 100 * time.Millisecond
+	printRedrawWait = 30 * time.Millisecond
+	drainLimit      = 256
+	readBufferSize  = 64 << 10
+	batchCount      = 2
+	cursorUp        = "A"
 )
 
 type Config struct {
@@ -39,8 +37,10 @@ type Renderer struct {
 	w        io.Writer
 	cfg      Config
 	state    *State
+	dec      decoder
+	lines    []Line
 	widths   []int
-	frame    string
+	frame    []string
 	printed  bool
 	notices  map[string]bool
 	buf      bytes.Buffer
@@ -72,66 +72,126 @@ func (r *Renderer) Consume(in io.Reader) error {
 	return r.consumeLive(in)
 }
 
-func (r *Renderer) consumePlain(in io.Reader) error {
-	br := bufio.NewReader(in)
+type lineReader struct {
+	br   *bufio.Reader
+	long []byte
+}
+
+func newLineReader(in io.Reader) *lineReader {
+	return &lineReader{br: bufio.NewReaderSize(in, readBufferSize)}
+}
+
+func (l *lineReader) next() ([]byte, error) {
+	l.long = l.long[:0]
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			r.handle(trimNewline(line))
+		chunk, err := l.br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			l.long = append(l.long, chunk...)
+			continue
+		}
+		line := chunk
+		if len(l.long) > 0 {
+			l.long = append(l.long, chunk...)
+			line = l.long
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			err = fmt.Errorf("reading nix log stream: %w", err)
+		}
+		return trimNewline(line), err
+	}
+}
+
+func (l *lineReader) drained() bool { return l.br.Buffered() == 0 }
+
+func (r *Renderer) consumePlain(in io.Reader) error {
+	lr := newLineReader(in)
+	for {
+		line, err := lr.next()
+		if len(line) > 0 || err == nil {
+			r.handle(line)
+		}
+		if err != nil || lr.drained() {
 			r.flush()
 		}
 		if errors.Is(err, io.EOF) {
 			return r.firstErr
 		}
 		if err != nil {
-			return fmt.Errorf("reading nix log stream: %w", err)
+			return err
 		}
 	}
 }
 
-type readResult struct {
-	line []byte
+type batch struct {
+	data []byte
+	ends []int
 	err  error
 }
 
-func readLines(in io.Reader, out chan<- readResult) {
-	defer close(out)
-	br := bufio.NewReader(in)
+func (b *batch) add(line []byte) {
+	b.data = append(b.data, line...)
+	b.ends = append(b.ends, len(b.data))
+}
+
+func (b *batch) reset() {
+	b.data, b.ends, b.err = b.data[:0], b.ends[:0], nil
+}
+
+func readBatches(in io.Reader, full chan<- *batch, free <-chan *batch) {
+	defer close(full)
+	lr := newLineReader(in)
+	cur := <-free
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			out <- readResult{line: trimNewline(line)}
-		}
-		if errors.Is(err, io.EOF) {
-			return
+		line, err := lr.next()
+		if len(line) > 0 || err == nil {
+			cur.add(line)
 		}
 		if err != nil {
-			out <- readResult{err: fmt.Errorf("reading nix log stream: %w", err)}
+			if !errors.Is(err, io.EOF) {
+				cur.err = err
+			}
+			full <- cur
 			return
+		}
+		if lr.drained() || len(cur.ends) >= drainLimit {
+			full <- cur
+			cur = <-free
 		}
 	}
 }
 
 func (r *Renderer) consumeLive(in io.Reader) error {
-	lines := make(chan readResult, drainLimit)
-	go readLines(in, lines)
+	full, free := make(chan *batch), make(chan *batch, batchCount)
+	for range batchCount {
+		free <- &batch{}
+	}
+	go readBatches(in, full, free)
 	ticker := time.NewTicker(frameInterval)
 	defer ticker.Stop()
-	r.buf.WriteString(hideCursor)
+	pending := time.NewTimer(printRedrawWait)
+	pending.Stop()
+	defer pending.Stop()
+	armed := false
+	r.buf.WriteString(ui.HideCursor)
 	var readErr error
 	for open := true; open; {
 		select {
-		case res, ok := <-lines:
+		case b, ok := <-full:
 			if !ok {
 				open = false
 				break
 			}
-			var err error
-			open, err = r.applyBatch(res, lines)
-			readErr = firstError(readErr, err)
-			if open && r.printed {
-				r.redraw()
+			r.handleBatch(b)
+			readErr = firstError(readErr, b.err)
+			b.reset()
+			free <- b
+			if r.printed && !armed {
+				pending.Reset(printRedrawWait)
+				armed = true
 			}
+		case <-pending.C:
+			armed = false
+			r.redraw()
 		case size := <-r.cfg.Resize:
 			r.resize(size)
 			r.redraw()
@@ -145,9 +205,17 @@ func (r *Renderer) consumeLive(in io.Reader) error {
 		r.overwrite(line)
 		r.buf.WriteByte('\n')
 	}
-	r.buf.WriteString(clearToEnd + showCursor)
+	r.buf.WriteString(ui.ClearToEnd + ui.ShowCursor)
 	r.flush()
 	return firstError(readErr, r.firstErr)
+}
+
+func (r *Renderer) handleBatch(b *batch) {
+	start := 0
+	for _, end := range b.ends {
+		r.handle(b.data[start:end])
+		start = end
+	}
 }
 
 func (r *Renderer) Measured() map[string]time.Duration { return r.state.Measured() }
@@ -157,23 +225,7 @@ func (r *Renderer) resize(size ui.Size) {
 		return
 	}
 	r.cfg.Width, r.cfg.Height = size.Width, size.Height
-	r.frame = ""
-}
-
-func (r *Renderer) applyBatch(first readResult, lines <-chan readResult) (bool, error) {
-	err := r.handleResult(first)
-	for range drainLimit {
-		select {
-		case res, ok := <-lines:
-			if !ok {
-				return false, err
-			}
-			err = firstError(err, r.handleResult(res))
-		default:
-			return true, err
-		}
-	}
-	return true, err
+	r.frame = nil
 }
 
 func firstError(first, next error) error {
@@ -183,28 +235,26 @@ func firstError(first, next error) error {
 	return next
 }
 
-func (r *Renderer) handleResult(res readResult) error {
-	if res.err != nil {
-		return res.err
+func (r *Renderer) fail(err error) {
+	if r.firstErr == nil {
+		r.firstErr = err
 	}
-	r.handle(res.line)
-	return nil
 }
 
 func (r *Renderer) handle(line []byte) {
-	ev, ok, err := Parse(line)
-	if err != nil && r.firstErr == nil {
-		r.firstErr = err
+	ev, ok, err := r.dec.decode(line)
+	if err != nil {
+		r.fail(err)
 	}
 	if !ok || err != nil {
 		r.print(string(line))
 		return
 	}
-	out, err := r.state.Apply(ev, r.cfg.Now())
-	if err != nil && r.firstErr == nil {
-		r.firstErr = err
+	r.lines, err = r.state.Apply(ev, r.cfg.Now(), r.lines[:0])
+	if err != nil {
+		r.fail(err)
 	}
-	for _, l := range out {
+	for _, l := range r.lines {
 		if text, ok := r.format(l); ok {
 			r.print(text)
 		}
@@ -216,7 +266,7 @@ func (r *Renderer) format(l Line) (string, bool) {
 		return l.String(), true
 	}
 	if l.Prefix != "" {
-		return r.cfg.Style.Paint(l.Prefix+">", ui.Blue) + " " + l.Text, true
+		return r.cfg.Style.Paint(l.Prefix+linePrefixMark, ui.Blue) + " " + l.Text, true
 	}
 	notice, ok := ui.Notable(r.cfg.Style, ui.Strip(l.Text))
 	if !ok {
@@ -243,8 +293,7 @@ func (r *Renderer) print(line string) {
 
 func (r *Renderer) redraw() {
 	lines := r.state.Frame(r.cfg.view(), r.cfg.Now())
-	frame := strings.Join(lines, "\n")
-	if len(r.widths) > 0 && frame == r.frame {
+	if len(r.widths) > 0 && slices.Equal(lines, r.frame) {
 		return
 	}
 	r.rewind()
@@ -252,19 +301,20 @@ func (r *Renderer) redraw() {
 		if i > 0 {
 			r.buf.WriteByte('\n')
 		}
-		r.overwrite(line)
-		r.widths = append(r.widths, ui.Width(line))
+		r.widths = append(r.widths, r.overwrite(line))
 	}
-	r.buf.WriteString(clearToEnd)
-	r.frame = frame
+	r.buf.WriteString(ui.ClearToEnd)
+	r.frame = lines
 	r.printed = false
 }
 
-func (r *Renderer) overwrite(line string) {
+func (r *Renderer) overwrite(line string) int {
 	r.buf.WriteString(line)
-	if width := ui.Width(line); width == 0 || width%r.cfg.Width != 0 {
-		r.buf.WriteString(clearLine)
+	width := ui.Width(line)
+	if width == 0 || width%r.cfg.Width != 0 {
+		r.buf.WriteString(ui.ClearLine)
 	}
+	return width
 }
 
 func (r *Renderer) rewind() {
@@ -274,7 +324,10 @@ func (r *Renderer) rewind() {
 	rows := screenRows(r.widths, r.cfg.Width)
 	r.buf.WriteByte('\r')
 	if rows > 1 {
-		r.buf.WriteString("\x1b[" + strconv.Itoa(rows-1) + "A")
+		var n [20]byte
+		r.buf.WriteString(ui.CSI)
+		r.buf.Write(strconv.AppendInt(n[:0], int64(rows-1), 10))
+		r.buf.WriteString(cursorUp)
 	}
 	r.widths = r.widths[:0]
 }
@@ -289,7 +342,7 @@ func screenRows(widths []int, termWidth int) int {
 
 func (r *Renderer) syncHead() string {
 	if r.cfg.live() {
-		return syncStart
+		return ui.SyncStart
 	}
 	return ""
 }
@@ -304,10 +357,10 @@ func (r *Renderer) flush() {
 		return
 	}
 	if r.cfg.live() {
-		r.buf.WriteString(syncEnd)
+		r.buf.WriteString(ui.SyncEnd)
 	}
-	if _, err := r.w.Write(r.buf.Bytes()); err != nil && r.firstErr == nil {
-		r.firstErr = fmt.Errorf("writing build progress: %w", err)
+	if _, err := r.w.Write(r.buf.Bytes()); err != nil {
+		r.fail(fmt.Errorf("writing build progress: %w", err))
 	}
 	r.resetBuf()
 }

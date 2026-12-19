@@ -226,8 +226,9 @@ func BenchmarkParse(b *testing.B) {
 	}
 	b.SetBytes(size / int64(len(lines)))
 	b.ReportAllocs()
+	var d decoder
 	for i := range b.N {
-		if _, _, err := Parse(lines[i%len(lines)]); err != nil {
+		if _, _, err := d.decode(lines[i%len(lines)]); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -235,12 +236,14 @@ func BenchmarkParse(b *testing.B) {
 
 func applyStream(b *testing.B, s *State, lines [][]byte) {
 	b.Helper()
+	var d decoder
+	var out []Line
 	for i, l := range lines {
-		ev, _, err := Parse(l)
-		if err != nil {
-			b.Fatal(err)
+		ev, _, err := d.decode(l)
+		if err == nil {
+			out, err = s.Apply(ev, benchClock(i), out[:0])
 		}
-		if _, err := s.Apply(ev, benchClock(i)); err != nil {
+		if err != nil {
 			b.Fatal(err)
 		}
 	}

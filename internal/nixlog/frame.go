@@ -195,11 +195,9 @@ func (s *State) fitRows(st ui.Style, now time.Time, budget int) []string {
 }
 
 func (s *State) active() []*Derivation {
-	var out []*Derivation
-	for _, d := range s.drvs {
-		if d.Status == Running || d.Status == Failed {
-			out = append(out, d)
-		}
+	out := make([]*Derivation, 0, len(s.live))
+	for d := range s.live {
+		out = append(out, d)
 	}
 	slices.SortFunc(out, compareDerivations)
 	return out
