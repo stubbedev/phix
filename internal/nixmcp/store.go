@@ -1,28 +1,35 @@
 package nixmcp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/stubbedev/phix/internal/ui"
 )
 
-func validateStoreQuery(query string) (string, string) {
-	if strings.TrimSpace(query) == "" {
-		return "", errCode("INVALID_PATH", "Store path required (e.g., '/nix/store/<hash>-<name>')")
+const (
+	maxFileSize    = 1024 * 1024
+	binarySniffLen = 8192
+)
+
+func (s *Server) withinStore(path string) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		resolved = filepath.Clean(path)
 	}
-	path := strings.TrimSpace(query)
-	if !strings.HasPrefix(path, "/") {
-		return "", errCode("INVALID_PATH", fmt.Sprintf("Absolute store path required, got %q", query))
-	}
-	if !validateStorePath(path) {
-		return "", errCode("INVALID_PATH", fmt.Sprintf("Invalid store path: must stay within /nix/store/, got %q", query))
-	}
-	return path, ""
+	return strings.HasPrefix(resolved, s.storeDir)
+}
+
+func (s *Server) outsideStore() error {
+	return fail(codeSecurity, "Invalid path: must stay within "+s.storeDir)
 }
 
 type fileEntry struct {
@@ -31,116 +38,156 @@ type fileEntry struct {
 	hasSize bool
 }
 
-func scanDirectory(target string) (dirs []string, files []fileEntry, err error) {
-	entries, err := os.ReadDir(target)
-	if err != nil {
-		return nil, nil, err
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		st, statErr := os.Stat(filepath.Join(target, name))
-		if statErr != nil {
-			files = append(files, fileEntry{name: name})
-			continue
-		}
-		if st.IsDir() {
-			dirs = append(dirs, name)
-		} else {
-			files = append(files, fileEntry{name: name, size: st.Size(), hasSize: true})
-		}
-	}
-	return dirs, files, nil
+type dirListing struct {
+	dirs  []string
+	files []fileEntry
 }
 
-func storeLs(_ context.Context, query string, limit int) string {
-	target, errStr := validateStoreQuery(query)
-	if errStr != "" {
-		return errStr
+func scanDirectory(target string) (dirListing, error) {
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return dirListing{}, err
 	}
+	var l dirListing
+	for _, e := range entries {
+		if e.IsDir() {
+			l.dirs = append(l.dirs, e.Name())
+			continue
+		}
+		info, err := e.Info()
+		if err == nil && info.Mode()&fs.ModeSymlink != 0 {
+			info, err = os.Stat(filepath.Join(target, e.Name()))
+		}
+		switch {
+		case err != nil:
+			l.files = append(l.files, fileEntry{name: e.Name()})
+		case info.IsDir():
+			l.dirs = append(l.dirs, e.Name())
+		default:
+			l.files = append(l.files, fileEntry{name: e.Name(), size: info.Size(), hasSize: true})
+		}
+	}
+	return l, nil
+}
+
+func listDirectory(target, display string, limit int) (string, error) {
 	info, err := os.Stat(target)
 	if err != nil {
-		return errCode("NOT_FOUND", "Path not found: "+target)
+		return "", fail(codeNotFound, "Path not found: "+display)
 	}
 	if !info.IsDir() {
-		return errCode("NOT_DIRECTORY", "Not a directory: "+target)
+		return "", fail(codeNotDirectory, "Not a directory: "+display)
 	}
-	dirs, files, err := scanDirectory(target)
+	l, err := scanDirectory(target)
 	if err != nil {
-		if os.IsPermission(err) {
-			return errCode("PERMISSION_ERROR", "Permission denied: "+target)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", failWith(codePermission, "Permission denied: "+display, err)
 		}
-		return errCode("OS_ERROR", "Cannot list directory: "+err.Error())
+		return "", failWith(codeOSError, "Cannot list directory", err)
 	}
-	totalDirs, totalFiles := len(dirs), len(files)
-	total := totalDirs + totalFiles
+	total := len(l.dirs) + len(l.files)
 	if total == 0 {
-		return fmt.Sprintf("Directory '%s' is empty.", target)
+		return fmt.Sprintf("Directory '%s' is empty.", display), nil
 	}
-
-	shownDirs := dirs
-	if len(shownDirs) > limit {
-		shownDirs = shownDirs[:limit]
+	dirs := l.dirs[:min(len(l.dirs), limit)]
+	files := l.files[:min(len(l.files), limit-len(dirs))]
+	header := fmt.Sprintf("Contents of %s (%d dirs, %d files):", display, len(l.dirs), len(l.files))
+	if shown := len(dirs) + len(files); shown < total {
+		header += fmt.Sprintf(" showing %d of %d", shown, total)
 	}
-	remaining := max(limit-len(shownDirs), 0)
-	shownFiles := files
-	if len(shownFiles) > remaining {
-		shownFiles = shownFiles[:remaining]
-	}
-	shownTotal := len(shownDirs) + len(shownFiles)
-
-	header := fmt.Sprintf("Contents of %s (%d dirs, %d files):", target, totalDirs, totalFiles)
-	if shownTotal < total {
-		header += fmt.Sprintf(" showing %d of %d", shownTotal, total)
-	}
-	lines := []string{header, ""}
-	for _, d := range shownDirs {
+	lines := make([]string, 0, 2+len(dirs)+len(files))
+	lines = append(lines, header, "")
+	for _, d := range dirs {
 		lines = append(lines, "  "+d+"/")
 	}
-	for _, f := range shownFiles {
+	for _, f := range files {
 		if f.hasSize {
-			lines = append(lines, fmt.Sprintf("  %s (%s)", f.name, ui.Bytes(f.size)))
+			lines = append(lines, "  "+f.name+" ("+ui.Bytes(f.size)+")")
 		} else {
 			lines = append(lines, "  "+f.name)
 		}
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), nil
 }
 
-func storeRead(_ context.Context, query string, limit int) string {
-	target, errStr := validateStoreQuery(query)
-	if errStr != "" {
-		return errStr
-	}
-	info, err := os.Stat(target)
+func readTextFile(target, display string, limit int) (string, error) {
+	f, err := os.Open(target)
 	if err != nil {
-		if os.IsPermission(err) {
-			return errCode("PERMISSION_ERROR", "Permission denied: "+target)
+		if errors.Is(err, fs.ErrPermission) {
+			return "", failWith(codePermission, "Permission denied: "+display, err)
 		}
-		return errCode("NOT_FOUND", "File not found: "+target)
+		return "", fail(codeNotFound, "File not found: "+display)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", failWith(codeOSError, "Cannot read file", err)
 	}
 	if info.IsDir() {
-		return errCode("IS_DIRECTORY", fmt.Sprintf("'%s' is a directory. Use type='ls' to list contents.", target))
+		return "", fail(codeIsDirectory, fmt.Sprintf("'%s' is a directory. Use type='%s' to list contents.", display, storeLs))
 	}
+	size := ui.Bytes(info.Size())
 	if info.Size() > maxFileSize {
-		return errCode("FILE_TOO_LARGE", fmt.Sprintf("File too large: %s (max %s)", ui.Bytes(info.Size()), ui.Bytes(maxFileSize)))
+		return "", fail(codeFileTooLarge, fmt.Sprintf("File too large: %s (max %s)", size, ui.Bytes(maxFileSize)))
 	}
-	if isBinaryFile(target) {
-		return errCode("BINARY_FILE", fmt.Sprintf("Binary file detected: %s (%s)", target, ui.Bytes(info.Size())))
+	br := bufio.NewReaderSize(f, binarySniffLen)
+	head, err := br.Peek(binarySniffLen)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", readError(display, err)
 	}
-	lines, totalLines, err := readFileWithLimit(target, limit)
+	if bytes.IndexByte(head, 0) >= 0 {
+		return "", fail(codeBinaryFile, fmt.Sprintf("Binary file detected: %s (%s)", display, size))
+	}
+	shown, total, err := readLines(br, limit)
 	if err != nil {
-		if os.IsPermission(err) {
-			return errCode("PERMISSION_ERROR", "Permission denied: "+target)
+		return "", readError(display, err)
+	}
+	lines := make([]string, 0, 5+len(shown))
+	lines = append(lines, "File: "+display, "Size: "+size, "")
+	if total > limit {
+		lines = append(lines, fmt.Sprintf("(Showing %d of %d lines)", limit, total), "")
+	}
+	return strings.Join(append(lines, shown...), "\n"), nil
+}
+
+func readError(display string, err error) error {
+	if errors.Is(err, fs.ErrPermission) {
+		return failWith(codePermission, "Permission denied: "+display, err)
+	}
+	return failWith(codeOSError, "Cannot read file", err)
+}
+
+func readLines(r io.Reader, limit int) (shown []string, total int, err error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), maxFileSize+1)
+	shown = make([]string, 0, min(limit, 1024))
+	for sc.Scan() {
+		if total < limit {
+			shown = append(shown, sc.Text())
 		}
-		return errCode("OS_ERROR", "Cannot read file: "+err.Error())
+		total++
 	}
-	header := []string{"File: " + target, "Size: " + ui.Bytes(info.Size()), ""}
-	if totalLines > limit {
-		header = append(header, fmt.Sprintf("(Showing %d of %d lines)", limit, totalLines), "")
+	return shown, total, sc.Err()
+}
+
+type storeCmd struct {
+	op    storeOp
+	path  string
+	limit int
+}
+
+func (c storeCmd) run(_ context.Context, s *Server, _ rootLister) (string, error) {
+	target := strings.TrimSpace(c.path)
+	switch {
+	case target == "":
+		return "", fail(codeInvalidPath, "Store path required (e.g., '"+s.storeDir+"<hash>-<name>')")
+	case !strings.HasPrefix(target, "/"):
+		return "", fail(codeInvalidPath, fmt.Sprintf("Absolute store path required, got %q", c.path))
+	case !s.withinStore(target):
+		return "", fail(codeInvalidPath, fmt.Sprintf("Invalid store path: must stay within %s, got %q", s.storeDir, c.path))
 	}
-	return strings.Join(append(header, lines...), "\n")
+	if c.op == storeLs {
+		return listDirectory(target, target, c.limit)
+	}
+	return readTextFile(target, target, c.limit)
 }

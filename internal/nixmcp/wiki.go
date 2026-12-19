@@ -7,15 +7,18 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
+)
+
+const (
+	wikiService      = "Wiki"
+	wikiExtractWidth = 1500
 )
 
 func wikiPageURL(title string) string {
-	return "https://wiki.nixos.org/wiki/" + url.PathEscape(strings.ReplaceAll(title, " ", "_"))
+	return wikiPageBase + url.PathEscape(strings.ReplaceAll(title, " ", "_"))
 }
 
-func searchWiki(ctx context.Context, query string, limit int) string {
-	normalized := strings.ReplaceAll(query, "-", " ")
+func (s *Server) searchWiki(ctx context.Context, c searchCmd) (string, error) {
 	var data struct {
 		Query struct {
 			Search []struct {
@@ -25,73 +28,63 @@ func searchWiki(ctx context.Context, query string, limit int) string {
 			} `json:"search"`
 		} `json:"query"`
 	}
-	err := getJSON(ctx, wikiAPI, map[string]string{
-		"action": "query", "list": "search", "srsearch": normalized,
-		"format": "json", "utf8": "1", "srlimit": strconv.Itoa(limit),
-	}, nil, 15*time.Second, &data)
-	if err != nil {
-		return errCode(apiErrCode(err), "Wiki API error: "+err.Error())
+	q := url.Values{
+		"action": {"query"}, "list": {"search"}, "srsearch": {strings.ReplaceAll(c.query, "-", " ")},
+		"format": {"json"}, "utf8": {"1"}, "srlimit": {strconv.Itoa(c.limit)},
 	}
-	if len(data.Query.Search) == 0 {
-		return fmt.Sprintf("No wiki articles found matching '%s'", query)
+	if err := s.fetchJSON(ctx, get(wikiAPI, q, plainHeader, apiTimeout), &data); err != nil {
+		return "", upstreamError(wikiService, err)
 	}
-	results := []string{fmt.Sprintf("Found %d wiki articles matching '%s':\n", len(data.Query.Search), query)}
-	for _, item := range data.Query.Search {
-		results = append(results, "* "+item.Title)
-		results = append(results, "  "+wikiPageURL(item.Title))
+	found := data.Query.Search
+	if len(found) == 0 {
+		return fmt.Sprintf("No wiki articles found matching '%s'", c.query), nil
+	}
+	lines := make([]string, 0, 1+5*len(found))
+	lines = append(lines, fmt.Sprintf("Found %d wiki articles matching '%s':\n", len(found), c.query))
+	for _, item := range found {
+		lines = append(lines, "* "+item.Title, "  "+wikiPageURL(item.Title))
 		if snip := stripHTML(item.Snippet); snip != "" {
-			results = append(results, "  "+truncate(snip, 200))
+			lines = append(lines, "  "+truncate(snip, summaryWidth))
 		}
 		if item.Wordcount > 0 {
-			results = append(results, fmt.Sprintf("  (%s words)", comma(item.Wordcount)))
+			lines = append(lines, "  ("+comma(item.Wordcount)+" words)")
 		}
-		results = append(results, "")
+		lines = append(lines, "")
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	return joinTrimmed(lines), nil
 }
 
-func infoWiki(ctx context.Context, title string) string {
+func (s *Server) infoWiki(ctx context.Context, c infoCmd) (string, error) {
 	var data struct {
 		Query struct {
-			Pages map[string]json.RawMessage `json:"pages"`
+			Pages map[string]struct {
+				Title   string          `json:"title"`
+				Extract string          `json:"extract"`
+				Missing json.RawMessage `json:"missing"`
+			} `json:"pages"`
 		} `json:"query"`
 	}
-	err := getJSON(ctx, wikiAPI, map[string]string{
-		"action": "query", "titles": title, "prop": "extracts|info",
-		"exintro": "1", "explaintext": "1", "format": "json",
-	}, nil, 15*time.Second, &data)
-	if err != nil {
-		return errCode(apiErrCode(err), "Wiki API error: "+err.Error())
+	q := url.Values{
+		"action": {"query"}, "titles": {c.query}, "prop": {"extracts|info"},
+		"exintro": {"1"}, "explaintext": {"1"}, "format": {"json"},
 	}
-	if len(data.Query.Pages) == 0 {
-		return errCode("NOT_FOUND", fmt.Sprintf("Wiki page '%s' not found", title))
+	if err := s.fetchJSON(ctx, get(wikiAPI, q, plainHeader, apiTimeout), &data); err != nil {
+		return "", upstreamError(wikiService, err)
 	}
-	var page struct {
-		Title   string  `json:"title"`
-		Extract string  `json:"extract"`
-		Missing *string `json:"missing"`
+	notFound := fail(codeNotFound, fmt.Sprintf("Wiki page '%s' not found", c.query))
+	if len(data.Query.Pages) != 1 {
+		return "", notFound
 	}
-	for _, raw := range data.Query.Pages {
-		_ = json.Unmarshal(raw, &page)
-
-		var probe map[string]json.RawMessage
-		_ = json.Unmarshal(raw, &probe)
-		if _, ok := probe["missing"]; ok {
-			return errCode("NOT_FOUND", fmt.Sprintf("Wiki page '%s' not found", title))
+	for _, page := range data.Query.Pages {
+		if page.Missing != nil {
+			return "", notFound
 		}
-		break
+		title := firstNonEmpty(page.Title, c.query)
+		lines := []string{"Wiki: " + title, "URL: " + wikiPageURL(title), ""}
+		if page.Extract != "" {
+			lines = append(lines, truncate(page.Extract, wikiExtractWidth))
+		}
+		return strings.Join(lines, "\n"), nil
 	}
-	pageTitle := page.Title
-	if pageTitle == "" {
-		pageTitle = title
-	}
-	results := []string{
-		"Wiki: " + pageTitle,
-		"URL: " + wikiPageURL(pageTitle),
-		"",
-	}
-	if extract := page.Extract; extract != "" {
-		results = append(results, truncate(extract, 1500))
-	}
-	return strings.Join(results, "\n")
+	return "", notFound
 }

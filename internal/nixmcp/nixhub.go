@@ -1,465 +1,449 @@
 package nixmcp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
 	"regexp"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/stubbedev/phix/internal/storepath"
 	"github.com/stubbedev/phix/internal/ui"
+)
+
+const (
+	nixhubService   = "NixHub"
+	nixhubRefGitHub = "github"
+	shortRevLen     = 8
+	programsShown   = 10
 )
 
 var hexCommit = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
 
-func nixhubHeaders() map[string]string {
-	return map[string]string{"Accept": "application/json", "User-Agent": userAgent()}
+type nixhubTimestamp struct {
+	t  time.Time
+	ok bool
 }
 
-func fetchNixhubPkg(ctx context.Context, name string) (string, []map[string]any) {
-	status, body, err := httpGet(ctx, nixhubAPI+"/v1/pkg", map[string]string{"name": name}, nixhubHeaders(), 15*time.Second)
-	if err != nil {
-		return nixhubTransportErr(err), nil
+func (ts *nixhubTimestamp) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
 	}
-	switch {
-	case status == 400 || status == 404:
-		return errCode("NOT_FOUND", fmt.Sprintf("Package '%s' not found", name)), nil
-	case status >= 500:
-		return errCode("SERVICE_ERROR", "NixHub API temporarily unavailable"), nil
-	case status < 200 || status >= 300:
-		return errCode("API_ERROR", fmt.Sprintf("NixHub API error: HTTP %d", status)), nil
+	switch x := v.(type) {
+	case float64:
+		ts.t, ts.ok = time.Unix(int64(x), 0).UTC(), true
+	case string:
+		ts.t, ts.ok = parseISOTime(x)
 	}
-	var data []map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return errMsg(err.Error()), nil
-	}
-	return "", data
+	return nil
 }
 
-func fetchNixhubResolve(ctx context.Context, name, version string) (map[string]any, int, error) {
-	if version == "" {
-		version = "latest"
-	}
-	status, body, err := httpGet(ctx, nixhubAPI+"/v2/resolve",
-		map[string]string{"name": name, "version": version}, nixhubHeaders(), 15*time.Second)
-	if err != nil {
-		return nil, 0, err
-	}
-	var data map[string]any
-	if status >= 200 && status < 300 {
-		_ = json.Unmarshal(body, &data)
-	}
-	return data, status, nil
-}
+type nixhubPlatforms []string
 
-func nixhubTransportErr(err error) string {
-	if apiErrCode(err) == "TIMEOUT" {
-		return errCode("TIMEOUT", "NixHub API timed out")
+func (p *nixhubPlatforms) UnmarshalJSON(b []byte) error {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
 	}
-	return errCode("API_ERROR", "NixHub API error: "+err.Error())
-}
-
-func searchNixhub(ctx context.Context, query string, limit int) string {
-	status, body, err := httpGet(ctx, nixhubAPI+"/v2/search", map[string]string{"q": query}, nixhubHeaders(), 15*time.Second)
-	if err != nil {
-		return nixhubTransportErr(err)
-	}
-	if status >= 500 {
-		return errCode("SERVICE_ERROR", "NixHub API temporarily unavailable")
-	}
-	if status < 200 || status >= 300 {
-		return errCode("API_ERROR", fmt.Sprintf("NixHub API error: HTTP %d", status))
-	}
-	var data struct {
-		TotalResults int              `json:"total_results"`
-		Results      []map[string]any `json:"results"`
-	}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return errMsg(err.Error())
-	}
-	packages := data.Results
-	if len(packages) == 0 {
-		return fmt.Sprintf("No packages found on NixHub matching '%s'", query)
-	}
-	if len(packages) > limit {
-		packages = packages[:limit]
-	}
-	total := data.TotalResults
-	if total == 0 {
-		total = len(packages)
-	}
-	results := []string{fmt.Sprintf("Found %d of %d packages on NixHub matching '%s':\n", len(packages), total, query)}
-	for _, pkg := range packages {
-		results = append(results, "* "+srcStr(pkg, "name"))
-		if v := srcStr(pkg, "version"); v != "" {
-			results = append(results, "  Version: "+v)
-		}
-		summary := srcStr(pkg, "summary")
-		if summary == "" {
-			summary = srcStr(pkg, "description")
-		}
-		if summary != "" {
-			results = append(results, "  "+truncate(summary, 200))
-		}
-		if lu := srcStr(pkg, "last_updated"); lu != "" {
-			if t, ok := parseISOTime(lu); ok {
-				results = append(results, "  Updated: "+t.Format("2006-01-02"))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		var name string
+		if len(r) > 0 && r[0] == '"' {
+			if err := json.Unmarshal(r, &name); err != nil {
+				return err
 			}
+		} else {
+			var obj struct {
+				System string `json:"system"`
+			}
+			if err := json.Unmarshal(r, &obj); err != nil {
+				return err
+			}
+			name = obj.System
 		}
-		results = append(results, "")
+		if name != "" {
+			out = append(out, name)
+		}
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	*p = out
+	return nil
 }
 
-func infoNixhub(ctx context.Context, name string) string {
-	errStr, pkgArray := fetchNixhubPkg(ctx, name)
-	if errStr != "" {
-		return errStr
-	}
-	if len(pkgArray) == 0 {
-		return errCode("NOT_FOUND", fmt.Sprintf("Package '%s' not found", name))
-	}
-	pkg := pkgArray[0]
-	version := srcStr(pkg, "version")
-	if version == "" {
-		version = "latest"
-	}
-
-	flakeRef, storePaths := nixhubResolveRefs(ctx, name, version)
-
-	results := []string{"Package: " + firstNonEmpty(srcStr(pkg, "name"), name)}
-	if version != "" {
-		results = append(results, "Version: "+version)
-	}
-	summary := srcStr(pkg, "summary")
-	if summary != "" {
-		results = append(results, "Summary: "+summary)
-	}
-	description := srcStr(pkg, "description")
-	if description != "" && description != summary {
-		results = append(results, "Description: "+truncate(description, 500))
-	}
-	results = append(results, "")
-	if lic := srcStr(pkg, "license"); lic != "" {
-		results = append(results, "License: "+lic)
-	}
-	if hp := srcStr(pkg, "homepage"); hp != "" {
-		results = append(results, "Homepage: "+hp)
-	}
-	if progs := nixhubPrograms(pkg); len(progs) > 0 {
-		results = append(results, "Programs: "+formatProgramList(progs))
-	}
-	if platforms := srcStrList(pkg, "platforms"); len(platforms) > 0 {
-		sorted := append([]string(nil), platforms...)
-		sort.Strings(sorted)
-		results = append(results, "Platforms: "+strings.Join(sorted, ", "))
-	}
-	if flakeRef != "" {
-		results = append(results, "", "Flake Reference:", "  "+flakeRef)
-	}
-	if len(storePaths) > 0 {
-		results = append(results, "", "Store Paths:")
-		keys := make([]string, 0, len(storePaths))
-		for k := range storePaths {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			results = append(results, fmt.Sprintf("  %s: %s", k, storePaths[k]))
-		}
-	}
-	return strings.Join(results, "\n")
+type nixhubSystem struct {
+	Programs         stringList `json:"programs"`
+	AttrPaths        []string   `json:"attr_paths"`
+	FlakeInstallable *struct {
+		Ref struct {
+			Type  string `json:"type"`
+			Owner string `json:"owner"`
+			Repo  string `json:"repo"`
+			Rev   string `json:"rev"`
+		} `json:"ref"`
+		AttrPath string `json:"attr_path"`
+	} `json:"flake_installable"`
+	Outputs []struct {
+		Path    string `json:"path"`
+		Default bool   `json:"default"`
+	} `json:"outputs"`
 }
 
-func nixhubDefaultOutputPath(sysInfo map[string]any) string {
-	outputs := getList(sysInfo, "outputs")
-	if len(outputs) == 0 {
+func (sys *nixhubSystem) flakeRef() string {
+	fi := sys.FlakeInstallable
+	if fi == nil || fi.Ref.Type != nixhubRefGitHub || fi.Ref.Owner == "" || fi.Ref.Repo == "" {
 		return ""
 	}
-	var first map[string]any
-	for i, o := range outputs {
-		om, _ := o.(map[string]any)
-		if om == nil {
-			continue
-		}
-		if i == 0 {
-			first = om
-		}
-		if d, ok := om["default"].(bool); ok && d {
-			return srcStr(om, "path")
+	rev := fi.Ref.Rev[:min(len(fi.Ref.Rev), shortRevLen)]
+	return "github:" + fi.Ref.Owner + "/" + fi.Ref.Repo + "/" + rev + "#" + fi.AttrPath
+}
+
+func (sys *nixhubSystem) defaultOutputPath() string {
+	for _, o := range sys.Outputs {
+		if o.Default {
+			return o.Path
 		}
 	}
-	if first != nil {
-		return srcStr(first, "path")
+	if len(sys.Outputs) > 0 {
+		return sys.Outputs[0].Path
 	}
 	return ""
 }
 
-func nixhubResolveRefs(ctx context.Context, name, version string) (string, map[string]string) {
-	storePaths := map[string]string{}
-	resolve, status, _ := fetchNixhubResolve(ctx, name, version)
-	if status < 200 || status >= 300 || resolve == nil {
-		return "", storePaths
-	}
-	systems := getMap(resolve, "systems")
-	if systems == nil {
-		return "", storePaths
-	}
-	flakeRef := ""
-	for sysName, v := range systems {
-		sysInfo, _ := v.(map[string]any)
-		if sysInfo == nil {
-			continue
-		}
-		if flakeRef == "" {
-			flakeRef = nixhubFlakeRef(sysInfo)
-		}
-		if path := nixhubDefaultOutputPath(sysInfo); path != "" {
-			storePaths[sysName] = path
-		}
-	}
-	return flakeRef, storePaths
-}
+type nixhubSystems map[string]nixhubSystem
 
-func nixhubFlakeRef(sysInfo map[string]any) string {
-	fi := getMap(sysInfo, "flake_installable")
-	if fi == nil {
-		return ""
-	}
-	ref := getMap(fi, "ref")
-	if ref == nil || srcStr(ref, "type") != "github" {
-		return ""
-	}
-	owner, repo, rev := srcStr(ref, "owner"), srcStr(ref, "repo"), srcStr(ref, "rev")
-	if len(rev) > 8 {
-		rev = rev[:8]
-	}
-	if owner == "" || repo == "" {
-		return ""
-	}
-	return fmt.Sprintf("github:%s/%s/%s#%s", owner, repo, rev, srcStr(fi, "attr_path"))
-}
+func (m nixhubSystems) names() []string { return slices.Sorted(maps.Keys(m)) }
 
-func nixhubPrograms(pkg map[string]any) []string {
-	systems := getMap(pkg, "systems")
-	if systems == nil {
-		return nil
-	}
-	for _, v := range systems {
-		if sysInfo, ok := v.(map[string]any); ok {
-			if progs := srcStrList(sysInfo, "programs"); len(progs) > 0 {
-				return progs
-			}
+func (m nixhubSystems) programs() []string {
+	for _, name := range m.names() {
+		if progs := m[name].Programs; len(progs) > 0 {
+			return progs
 		}
 	}
 	return nil
 }
 
-func formatProgramList(programs []string) string {
-	progs := programs
-	if len(progs) > 10 {
-		progs = progs[:10]
+func (m nixhubSystems) attrPath() string {
+	for _, name := range m.names() {
+		if ap := m[name].AttrPaths; len(ap) > 0 {
+			return ap[0]
+		}
 	}
-	s := strings.Join(progs, ", ")
-	if len(programs) > 10 {
+	return ""
+}
+
+type nixhubRelease struct {
+	Name        string          `json:"name"`
+	Version     string          `json:"version"`
+	Summary     string          `json:"summary"`
+	Description string          `json:"description"`
+	License     string          `json:"license"`
+	Homepage    string          `json:"homepage"`
+	Platforms   nixhubPlatforms `json:"platforms"`
+	CommitHash  string          `json:"commit_hash"`
+	LastUpdated nixhubTimestamp `json:"last_updated"`
+	Systems     nixhubSystems   `json:"systems"`
+}
+
+type nixhubResolved struct {
+	Name    string        `json:"name"`
+	Version string        `json:"version"`
+	Systems nixhubSystems `json:"systems"`
+}
+
+func packageNotFound(name string) error {
+	return fail(codeNotFound, fmt.Sprintf("Package '%s' not found", name))
+}
+
+func nixhubError(name string, err error) error {
+	if hasStatus(err, http.StatusBadRequest) || hasStatus(err, http.StatusNotFound) {
+		return packageNotFound(name)
+	}
+	return upstreamError(nixhubService, err)
+}
+
+func (s *Server) fetchNixhubPkg(ctx context.Context, name string) ([]nixhubRelease, error) {
+	var releases []nixhubRelease
+	if err := s.fetchJSON(ctx, get(nixhubAPI+"/v1/pkg", url.Values{"name": {name}}, jsonHeader, apiTimeout), &releases); err != nil {
+		return nil, nixhubError(name, err)
+	}
+	if len(releases) == 0 {
+		return nil, packageNotFound(name)
+	}
+	return releases, nil
+}
+
+func (s *Server) fetchNixhubResolve(ctx context.Context, name, version string) (nixhubResolved, error) {
+	var data nixhubResolved
+	q := url.Values{"name": {name}, "version": {version}}
+	if err := s.fetchJSON(ctx, get(nixhubAPI+"/v2/resolve", q, jsonHeader, apiTimeout), &data); err != nil {
+		return nixhubResolved{}, nixhubError(name, err)
+	}
+	return data, nil
+}
+
+func (s *Server) searchNixhub(ctx context.Context, c searchCmd) (string, error) {
+	var data struct {
+		TotalResults int `json:"total_results"`
+		Results      []struct {
+			Name        string          `json:"name"`
+			Version     string          `json:"version"`
+			Summary     string          `json:"summary"`
+			Description string          `json:"description"`
+			LastUpdated nixhubTimestamp `json:"last_updated"`
+		} `json:"results"`
+	}
+	if err := s.fetchJSON(ctx, get(nixhubAPI+"/v2/search", url.Values{"q": {c.query}}, jsonHeader, apiTimeout), &data); err != nil {
+		return "", upstreamError(nixhubService, err)
+	}
+	packages := data.Results
+	if len(packages) == 0 {
+		return fmt.Sprintf("No packages found on NixHub matching '%s'", c.query), nil
+	}
+	packages = packages[:min(len(packages), c.limit)]
+	total := data.TotalResults
+	if total == 0 {
+		total = len(packages)
+	}
+	lines := make([]string, 0, 1+5*len(packages))
+	lines = append(lines, fmt.Sprintf("Found %d of %d packages on NixHub matching '%s':\n", len(packages), total, c.query))
+	for _, pkg := range packages {
+		lines = append(lines, "* "+pkg.Name)
+		if pkg.Version != "" {
+			lines = append(lines, "  Version: "+pkg.Version)
+		}
+		if summary := firstNonEmpty(pkg.Summary, pkg.Description); summary != "" {
+			lines = append(lines, "  "+truncate(summary, summaryWidth))
+		}
+		if pkg.LastUpdated.ok {
+			lines = append(lines, "  Updated: "+pkg.LastUpdated.t.Format(dateLayout))
+		}
+		lines = append(lines, "")
+	}
+	return joinTrimmed(lines), nil
+}
+
+func (s *Server) infoNixhub(ctx context.Context, c infoCmd) (string, error) {
+	releases, err := s.fetchNixhubPkg(ctx, c.query)
+	if err != nil {
+		return "", err
+	}
+	pkg := &releases[0]
+	version := firstNonEmpty(pkg.Version, latestVersion)
+	flakeRef, storePaths := s.nixhubResolveRefs(ctx, c.query, version)
+
+	lines := []string{"Package: " + firstNonEmpty(pkg.Name, c.query), "Version: " + version}
+	if pkg.Summary != "" {
+		lines = append(lines, "Summary: "+pkg.Summary)
+	}
+	if pkg.Description != "" && pkg.Description != pkg.Summary {
+		lines = append(lines, "Description: "+truncate(pkg.Description, 500))
+	}
+	lines = append(lines, "")
+	if pkg.License != "" {
+		lines = append(lines, "License: "+pkg.License)
+	}
+	if pkg.Homepage != "" {
+		lines = append(lines, "Homepage: "+pkg.Homepage)
+	}
+	if progs := pkg.Systems.programs(); len(progs) > 0 {
+		lines = append(lines, "Programs: "+formatProgramList(progs))
+	}
+	if len(pkg.Platforms) > 0 {
+		lines = append(lines, "Platforms: "+strings.Join(slices.Sorted(slices.Values(pkg.Platforms)), ", "))
+	}
+	if flakeRef != "" {
+		lines = append(lines, "", "Flake Reference:", "  "+flakeRef)
+	}
+	if len(storePaths) > 0 {
+		lines = append(lines, "", "Store Paths:")
+		lines = append(lines, storePaths...)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Server) nixhubResolveRefs(ctx context.Context, name, version string) (string, []string) {
+	resolved, err := s.fetchNixhubResolve(ctx, name, version)
+	if err != nil {
+		return "", nil
+	}
+	flakeRef := ""
+	var storePaths []string
+	for _, sysName := range resolved.Systems.names() {
+		sys := resolved.Systems[sysName]
+		flakeRef = firstNonEmpty(flakeRef, sys.flakeRef())
+		if path := sys.defaultOutputPath(); path != "" {
+			storePaths = append(storePaths, "  "+sysName+": "+path)
+		}
+	}
+	return flakeRef, storePaths
+}
+
+func formatProgramList(programs []string) string {
+	s := strings.Join(programs[:min(len(programs), programsShown)], ", ")
+	if len(programs) > programsShown {
 		s += fmt.Sprintf(" ... (%d total)", len(programs))
 	}
 	return s
 }
 
-func checkBinaryCache(ctx context.Context, name, version, system string) string {
-	if version == "" {
-		version = "latest"
-	}
-	data, status, err := fetchNixhubResolve(ctx, name, version)
+type cacheCmd struct {
+	pkg     string
+	version string
+	system  string
+}
+
+func (c cacheCmd) run(ctx context.Context, s *Server, _ rootLister) (string, error) {
+	data, err := s.fetchNixhubResolve(ctx, c.pkg, c.version)
 	if err != nil {
-		return nixhubTransportErr(err)
+		return "", err
 	}
-	switch {
-	case status == 400 || status == 404:
-		return errCode("NOT_FOUND", fmt.Sprintf("Package '%s' not found", name))
-	case status >= 500:
-		return errCode("SERVICE_ERROR", "NixHub API temporarily unavailable")
-	case status < 200 || status >= 300:
-		return errCode("API_ERROR", fmt.Sprintf("NixHub API error: HTTP %d", status))
+	pkgName := firstNonEmpty(data.Name, c.pkg)
+	pkgVersion := firstNonEmpty(data.Version, c.version)
+	if data.Systems == nil {
+		return "", fail(codeAPIError, "Invalid systems data from NixHub")
 	}
-	if data == nil {
-		return errCode("API_ERROR", "Invalid response from NixHub")
+	allSystems := data.Systems.names()
+	if len(allSystems) == 0 {
+		return "", fail(codeNotFound, fmt.Sprintf("No systems found for %s@%s", c.pkg, pkgVersion))
 	}
-
-	pkgName := firstNonEmpty(srcStr(data, "name"), name)
-	pkgVersion := firstNonEmpty(srcStr(data, "version"), version)
-	systemsData := getMap(data, "systems")
-	if systemsData == nil {
-		return errCode("API_ERROR", "Invalid systems data from NixHub")
-	}
-
-	type sysEntry struct{ name, storePath string }
-	var systems []sysEntry
-	allSysNames := make([]string, 0, len(systemsData))
-	for sysName := range systemsData {
-		allSysNames = append(allSysNames, sysName)
-	}
-	sort.Strings(allSysNames)
-	for _, sysName := range allSysNames {
-		sysInfo, _ := systemsData[sysName].(map[string]any)
-		if sysInfo == nil {
-			continue
+	systems := allSystems
+	if c.system != "" {
+		if _, ok := data.Systems[c.system]; !ok {
+			return "", fail(codeNotFound, fmt.Sprintf("System '%s' not available. Available: %s", c.system, strings.Join(allSystems, ", ")))
 		}
-		systems = append(systems, sysEntry{sysName, nixhubDefaultOutputPath(sysInfo)})
-	}
-	if len(systems) == 0 {
-		return errCode("NOT_FOUND", fmt.Sprintf("No systems found for %s@%s", name, pkgVersion))
-	}
-	if system != "" {
-		filtered := systems[:0]
-		for _, s := range systems {
-			if s.name == system {
-				filtered = append(filtered, s)
-			}
-		}
-		systems = filtered
-		if len(systems) == 0 {
-			return errCode("NOT_FOUND", fmt.Sprintf("System '%s' not available. Available: %s", system, strings.Join(allSysNames, ", ")))
-		}
+		systems = []string{c.system}
 	}
 
-	results := []string{fmt.Sprintf("Binary Cache Status: %s@%s", pkgName, pkgVersion), ""}
-
-	sysResults := make([][]string, len(systems))
+	sections := make([][]string, len(systems))
 	var wg sync.WaitGroup
-	for i, s := range systems {
-		wg.Go(func() {
-			sysResults[i] = checkSystemCache(ctx, s.name, s.storePath)
-		})
+	for i, name := range systems {
+		sys := data.Systems[name]
+		wg.Go(func() { sections[i] = s.systemCacheStatus(ctx, name, sys.defaultOutputPath()) })
 	}
 	wg.Wait()
-	for _, sr := range sysResults {
-		results = append(results, sr...)
+	lines := []string{fmt.Sprintf("Binary Cache Status: %s@%s", pkgName, pkgVersion), ""}
+	for _, sec := range sections {
+		lines = append(lines, sec...)
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	return joinTrimmed(lines), nil
 }
 
-func checkSystemCache(ctx context.Context, sysName, storePath string) []string {
-	results := []string{"System: " + sysName}
+func (s *Server) systemCacheStatus(ctx context.Context, system, storePath string) []string {
+	lines := []string{"System: " + system}
 	if storePath == "" {
-		return append(results, "  Store path: Not available", "  Status: UNKNOWN", "")
+		return append(lines, "  Store path: Not available", "  Status: UNKNOWN", "")
 	}
-	results = append(results, "  Store path: "+storePath)
+	lines = append(lines, "  Store path: "+storePath)
+	if !storepath.Valid(storePath) {
+		return append(lines, "  Status: UNKNOWN (invalid store path)", "")
+	}
+	hash, _, _ := strings.Cut(strings.TrimPrefix(storePath, storepath.Dir), "-")
 
-	storeHash := ""
-	parts := strings.Split(storePath, "/")
-	if len(parts) >= 4 {
-		storeHash = strings.SplitN(parts[3], "-", 2)[0]
-	}
-	if len(storeHash) != 32 {
-		return append(results, "  Status: UNKNOWN (invalid store path)", "")
-	}
-
-	narURL := fmt.Sprintf("%s/%s.narinfo", cacheNixosOrg, storeHash)
-	status, body, err := httpGet(ctx, narURL, nil, nil, 5*time.Second)
+	var ni narInfo
+	err := s.fetch(ctx, get(cacheNixosOrg+"/"+hash+".narinfo", nil, plainHeader, shortTimeout), func(r io.Reader) error {
+		var err error
+		ni, err = parseNarInfo(r)
+		return err
+	})
 	switch {
-	case err != nil:
-		results = append(results, "  Status: UNKNOWN (cache check failed)")
-	case status == 200:
-		ni := parseNarInfo(string(body))
-		results = append(results, "  Status: CACHED")
-		if ni.hasFileSize {
-			results = append(results, "  Download size: "+ui.Bytes(ni.fileSize))
+	case err == nil:
+		lines = append(lines, "  Status: CACHED")
+		if ni.fileSize >= 0 {
+			lines = append(lines, "  Download size: "+ui.Bytes(ni.fileSize))
 		}
-		if ni.hasNarSize {
-			results = append(results, "  Unpacked size: "+ui.Bytes(ni.narSize))
+		if ni.narSize >= 0 {
+			lines = append(lines, "  Unpacked size: "+ui.Bytes(ni.narSize))
 		}
 		if ni.compression != "" {
-			results = append(results, "  Compression: "+ni.compression)
+			lines = append(lines, "  Compression: "+ni.compression)
 		}
-	case status == 404:
-		results = append(results, "  Status: NOT CACHED")
+	case hasStatus(err, http.StatusNotFound):
+		lines = append(lines, "  Status: NOT CACHED")
 	default:
-		results = append(results, fmt.Sprintf("  Status: UNKNOWN (HTTP %d)", status))
+		if se, ok := errors.AsType[*statusError](err); ok {
+			lines = append(lines, fmt.Sprintf("  Status: UNKNOWN (HTTP %d)", se.status))
+		} else {
+			lines = append(lines, "  Status: UNKNOWN (cache check failed)")
+		}
 	}
-	return append(results, "")
+	return append(lines, "")
 }
 
-func formatRelease(release map[string]any) []string {
-	var results []string
-	version := srcStr(release, "version")
-	if version == "" {
-		version = "unknown"
-	}
-	results = append(results, "* "+version)
-
-	if lu, ok := release["last_updated"]; ok && lu != nil {
-		switch n := lu.(type) {
-		case float64:
-			results = append(results, "  Updated: "+time.Unix(int64(n), 0).UTC().Format("2006-01-02"))
-		case string:
-			if t, ok := parseISOTime(n); ok {
-				results = append(results, "  Updated: "+t.Format("2006-01-02"))
-			}
-		}
-	}
-
-	platformSystems := map[string]bool{}
-	for _, p := range getList(release, "platforms") {
-		switch v := p.(type) {
-		case string:
-			platformSystems[v] = true
-		case map[string]any:
-			if s := srcStr(v, "system"); s != "" {
-				platformSystems[s] = true
-			}
-		}
-	}
-	if len(platformSystems) > 0 {
-		hasLinux, hasDarwin := false, false
-		all := make([]string, 0, len(platformSystems))
-		for s := range platformSystems {
-			all = append(all, s)
-			if strings.Contains(s, "linux") {
-				hasLinux = true
-			}
-			if strings.Contains(s, "darwin") {
-				hasDarwin = true
-			}
-		}
-		switch {
-		case hasLinux && hasDarwin:
-			results = append(results, "  Platforms: Linux and macOS")
-		case hasLinux:
-			results = append(results, "  Platforms: Linux")
-		case hasDarwin:
-			results = append(results, "  Platforms: macOS")
-		default:
-			sort.Strings(all)
-			results = append(results, "  Platforms: "+strings.Join(all, ", "))
-		}
-	}
-
-	commit := srcStr(release, "commit_hash")
-	if commit != "" && hexCommit.MatchString(commit) {
-		results = append(results, "  Nixpkgs commit: "+commit)
-		if attr := firstAttrPath(release); attr != "" {
-			results = append(results, "  Attribute: "+attr)
-		}
-	}
-	return results
+type narInfo struct {
+	fileSize    int64
+	narSize     int64
+	compression string
 }
 
-func firstAttrPath(release map[string]any) string {
-	systems := getMap(release, "systems")
-	if systems == nil {
-		return ""
-	}
-	for _, v := range systems {
-		if sysInfo, ok := v.(map[string]any); ok {
-			if ap := getList(sysInfo, "attr_paths"); len(ap) > 0 {
-				return fmt.Sprint(ap[0])
+func parseNarInfo(r io.Reader) (narInfo, error) {
+	ni := narInfo{fileSize: -1, narSize: -1}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		k, v, ok := strings.Cut(sc.Text(), ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "filesize":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				ni.fileSize = n
 			}
+		case "narsize":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				ni.narSize = n
+			}
+		case "compression":
+			ni.compression = v
 		}
 	}
-	return ""
+	return ni, sc.Err()
+}
+
+func (r *nixhubRelease) format() []string {
+	lines := []string{"* " + firstNonEmpty(r.Version, "unknown")}
+	if r.LastUpdated.ok {
+		lines = append(lines, "  Updated: "+r.LastUpdated.t.Format(dateLayout))
+	}
+	if len(r.Platforms) > 0 {
+		lines = append(lines, "  Platforms: "+platformSummary(r.Platforms))
+	}
+	return append(lines, r.commitLines("  ")...)
+}
+
+func (r *nixhubRelease) commitLines(indent string) []string {
+	if !hexCommit.MatchString(r.CommitHash) {
+		return nil
+	}
+	lines := []string{indent + "Nixpkgs commit: " + r.CommitHash}
+	if attr := r.Systems.attrPath(); attr != "" {
+		lines = append(lines, "  Attribute: "+attr)
+	}
+	return lines
+}
+
+func platformSummary(platforms []string) string {
+	hasLinux := slices.ContainsFunc(platforms, func(p string) bool { return strings.Contains(p, "linux") })
+	hasDarwin := slices.ContainsFunc(platforms, func(p string) bool { return strings.Contains(p, "darwin") })
+	switch {
+	case hasLinux && hasDarwin:
+		return "Linux and macOS"
+	case hasLinux:
+		return "Linux"
+	case hasDarwin:
+		return "macOS"
+	default:
+		sorted := slices.Sorted(slices.Values(platforms))
+		return strings.Join(slices.Compact(sorted), ", ")
+	}
 }

@@ -1,353 +1,341 @@
 package nixmcp
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 )
 
-var renderedHTMLTag = regexp.MustCompile(`<[^>]+>`)
-
 const (
-	nixosOptionType       = "option"
-	homeManagerOptionType = "home-manager-option"
+	nixosSearchService = "NixOS search"
+	homeManagerLabel   = "Home Manager options"
+	renderedHTMLOpen   = "<rendered-html>"
+	renderedHTMLClose  = "</rendered-html>"
 )
 
 func cleanOptionDesc(desc string) string {
-	if strings.Contains(desc, "<rendered-html>") {
-		desc = strings.ReplaceAll(desc, "<rendered-html>", "")
-		desc = strings.ReplaceAll(desc, "</rendered-html>", "")
-		desc = strings.TrimSpace(renderedHTMLTag.ReplaceAllString(desc, ""))
+	if !strings.Contains(desc, renderedHTMLOpen) {
+		return desc
 	}
-	return desc
+	desc = strings.ReplaceAll(desc, renderedHTMLOpen, "")
+	desc = strings.ReplaceAll(desc, renderedHTMLClose, "")
+	return strings.TrimSpace(stripTags(desc))
 }
 
-func searchNixOS(ctx context.Context, query, searchType string, limit int, channel string) string {
-	if searchType == "flakes" {
-		return searchFlakes(ctx, query, limit)
-	}
-	if searchType == "options" {
-		return searchOptions(ctx, query, "options", nixosOptionType, limit, channel)
-	}
-
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
-	}
-
-	var q map[string]any
-	switch searchType {
-	case "packages":
-		pnameQuery := query
-		if _, after, ok := strings.CutLast(query, "."); ok {
-			pnameQuery = after
+func stripTags(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		open := strings.IndexByte(s, '<')
+		if open < 0 {
+			break
 		}
-		q = map[string]any{"bool": map[string]any{
-			"must": []any{map[string]any{"term": map[string]any{"type": "package"}}},
-			"should": []any{
-				map[string]any{"match": map[string]any{"package_pname": map[string]any{"query": pnameQuery, "boost": 3}}},
-				map[string]any{"match": map[string]any{"package_attr_name": map[string]any{"query": query, "boost": 2}}},
-				map[string]any{"match": map[string]any{"package_description": pnameQuery}},
-			},
-			"minimum_should_match": 1,
-		}}
-	default:
-		q = map[string]any{"bool": map[string]any{
-			"must": []any{map[string]any{"term": map[string]any{"type": "package"}}},
-			"should": []any{
-				map[string]any{"match": map[string]any{"package_programs": map[string]any{"query": query, "boost": 2}}},
-				map[string]any{"match": map[string]any{"package_pname": query}},
-			},
-			"minimum_should_match": 1,
-		}}
-	}
-
-	hits, err := esQuery(ctx, index, q, limit)
-	if err != nil {
-		return errMsg(err.Error())
-	}
-	if len(hits) == 0 {
-		return fmt.Sprintf("No %s found matching '%s'", searchType, query)
-	}
-
-	results := []string{fmt.Sprintf("Found %d %s matching '%s':\n", len(hits), searchType, query)}
-	for _, hit := range hits {
-		src := hit.Source
-		switch searchType {
-		case "packages":
-			name := srcStr(src, "package_pname")
-			attr := srcStr(src, "package_attr_name")
-			version := srcStr(src, "package_pversion")
-			desc := srcStr(src, "package_description")
-			display := name
-			if attr != "" && attr != name {
-				display = attr
-			}
-			results = append(results, fmt.Sprintf("* %s (%s)", display, version))
-			if desc != "" {
-				results = append(results, "  "+desc)
-			}
-			results = append(results, "")
-		default:
-			pkgName := srcStr(src, "package_pname")
-			ql := strings.ToLower(query)
-			for _, prog := range srcStrList(src, "package_programs") {
-				if strings.ToLower(prog) == ql {
-					results = append(results, fmt.Sprintf("* %s (provided by %s)", prog, pkgName))
-					results = append(results, "")
-				}
-			}
+		end := strings.IndexByte(s[open:], '>')
+		if end < 0 {
+			break
 		}
+		b.WriteString(s[:open])
+		s = s[open+end+1:]
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	b.WriteString(s)
+	return b.String()
 }
 
-func searchHomeManagerOptions(ctx context.Context, query string, limit int, channel string) string {
-	return searchOptions(ctx, query, "Home Manager options", homeManagerOptionType, limit, channel)
-}
-
-func searchOptions(ctx context.Context, query, label, optionType string, limit int, channel string) string {
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
+func packageQuery(query string) esClause {
+	pname := query
+	if _, after, ok := strings.CutLast(query, "."); ok {
+		pname = after
 	}
-	hits, err := esQuery(ctx, index, optionSearchQuery(query, optionType), limit)
-	if err != nil {
-		return errMsg(err.Error())
-	}
-	if len(hits) == 0 {
-		return fmt.Sprintf("No %s found matching '%s'", label, query)
-	}
-
-	results := []string{fmt.Sprintf("Found %d %s matching '%s':\n", len(hits), label, query)}
-	for _, hit := range hits {
-		src := hit.Source
-		name := srcStr(src, "option_name")
-		optType := srcStr(src, "option_type")
-		desc := cleanOptionDesc(srcStr(src, "option_description"))
-		results = append(results, "* "+name)
-		if optType != "" {
-			results = append(results, "  Type: "+optType)
-		}
-		if desc != "" {
-			results = append(results, "  "+desc)
-		}
-		results = append(results, "")
-	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
-}
-
-func optionSearchQuery(query, optionType string) map[string]any {
-	return map[string]any{"bool": map[string]any{
-		"must": []any{map[string]any{"term": map[string]any{"type": optionType}}},
-		"should": []any{
-			map[string]any{"wildcard": map[string]any{"option_name": "*" + query + "*"}},
-			map[string]any{"match": map[string]any{"option_description": query}},
+	return esBool{
+		Must: []esClause{esTypeIs(docTypePackage)},
+		Should: []esClause{
+			esMatchBoost(fieldPackagePname, pname, 3),
+			esMatchBoost(fieldPackageAttrName, query, 2),
+			esMatch(fieldPackageDescription, pname),
 		},
-		"minimum_should_match": 1,
-	}}
+		MinimumShouldMatch: 1,
+	}.clause()
 }
 
-func infoNixOS(ctx context.Context, name, infoType, channel string) string {
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
-	}
-	if infoType == "package" {
-		return infoNixOSPackage(ctx, index, name, channel)
-	}
-	return infoNixOSOption(ctx, index, name)
+func programQuery(query string) esClause {
+	return esBool{
+		Must: []esClause{esTypeIs(docTypePackage)},
+		Should: []esClause{
+			esMatchBoost(fieldPackagePrograms, query, 2),
+			esMatch(fieldPackagePname, query),
+		},
+		MinimumShouldMatch: 1,
+	}.clause()
 }
 
-func infoNixOSPackage(ctx context.Context, index, name, channel string) string {
-	attrQuery := map[string]any{"bool": map[string]any{"must": []any{
-		map[string]any{"term": map[string]any{"type": "package"}},
-		map[string]any{"term": map[string]any{"package_attr_name": name}},
-	}}}
-	hits, err := esQuery(ctx, index, attrQuery, 1)
+func optionQuery(query, optionType string) esClause {
+	return esBool{
+		Must: []esClause{esTypeIs(optionType)},
+		Should: []esClause{
+			esWildcard(fieldOptionName, "*"+query+"*"),
+			esMatch(fieldOptionDescription, query),
+		},
+		MinimumShouldMatch: 1,
+	}.clause()
+}
+
+func exactQuery(docType, field, value string) esClause {
+	return esBool{Must: []esClause{esTypeIs(docType), esTerm(field, value)}}.clause()
+}
+
+func (s *Server) searchNixOS(ctx context.Context, c searchCmd) (string, error) {
+	switch c.kind {
+	case searchFlakes:
+		return s.searchFlakes(ctx, c)
+	case searchOptions:
+		return s.searchOptions(ctx, c, searchOptions.String(), docTypeOption)
+	case searchPrograms:
+		return s.searchPackages(ctx, c, programQuery(c.query), formatProgramHit)
+	default:
+		return s.searchPackages(ctx, c, packageQuery(c.query), formatPackageHit)
+	}
+}
+
+func formatPackageHit(lines []string, src *esSource, _ string) []string {
+	display := src.PackagePname
+	if src.PackageAttrName != "" && src.PackageAttrName != src.PackagePname {
+		display = src.PackageAttrName
+	}
+	lines = append(lines, "* "+display+" ("+src.PackagePversion+")")
+	if src.PackageDescription != "" {
+		lines = append(lines, "  "+src.PackageDescription)
+	}
+	return append(lines, "")
+}
+
+func formatProgramHit(lines []string, src *esSource, query string) []string {
+	for _, prog := range src.PackagePrograms {
+		if strings.EqualFold(prog, query) {
+			lines = append(lines, "* "+prog+" (provided by "+src.PackagePname+")", "")
+		}
+	}
+	return lines
+}
+
+func (s *Server) searchPackages(
+	ctx context.Context,
+	c searchCmd,
+	query esClause,
+	format func([]string, *esSource, string) []string,
+) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
 	if err != nil {
-		return errMsg(err.Error())
+		return "", err
 	}
-
-	matchedVia := "attribute"
-	var pnameCandidates []esHit
+	hits, err := s.esQuery(ctx, index, query, c.limit)
+	if err != nil {
+		return "", err
+	}
 	if len(hits) == 0 {
-		pnameQuery := map[string]any{"bool": map[string]any{"must": []any{
-			map[string]any{"term": map[string]any{"type": "package"}},
-			map[string]any{"term": map[string]any{"package_pname": name}},
-		}}}
-		pnameCandidates, err = esQuery(ctx, index, pnameQuery, 5)
+		return fmt.Sprintf("No %s found matching '%s'", c.kind, c.query), nil
+	}
+	lines := make([]string, 0, 1+3*len(hits))
+	lines = append(lines, fmt.Sprintf("Found %d %s matching '%s':\n", len(hits), c.kind, c.query))
+	for i := range hits {
+		lines = format(lines, &hits[i].Source, c.query)
+	}
+	return joinTrimmed(lines), nil
+}
+
+func (s *Server) searchHomeManager(ctx context.Context, c searchCmd) (string, error) {
+	return s.searchOptions(ctx, c, homeManagerLabel, docTypeHomeManagerOption)
+}
+
+func (s *Server) searchOptions(ctx context.Context, c searchCmd, label, optionType string) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
+	if err != nil {
+		return "", err
+	}
+	hits, err := s.esQuery(ctx, index, optionQuery(c.query, optionType), c.limit)
+	if err != nil {
+		return "", err
+	}
+	if len(hits) == 0 {
+		return fmt.Sprintf("No %s found matching '%s'", label, c.query), nil
+	}
+	lines := make([]string, 0, 1+4*len(hits))
+	lines = append(lines, fmt.Sprintf("Found %d %s matching '%s':\n", len(hits), label, c.query))
+	for i := range hits {
+		src := &hits[i].Source
+		lines = append(lines, "* "+src.OptionName)
+		if src.OptionType != "" {
+			lines = append(lines, "  Type: "+src.OptionType)
+		}
+		if desc := cleanOptionDesc(src.OptionDescription); desc != "" {
+			lines = append(lines, "  "+desc)
+		}
+		lines = append(lines, "")
+	}
+	return joinTrimmed(lines), nil
+}
+
+func (s *Server) infoNixOS(ctx context.Context, c infoCmd) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
+	if err != nil {
+		return "", err
+	}
+	if c.kind == infoPackage {
+		return s.infoPackage(ctx, index, c)
+	}
+	return s.infoOption(ctx, index, c.query, docTypeOption)
+}
+
+func (s *Server) infoPackage(ctx context.Context, index string, c infoCmd) (string, error) {
+	hits, err := s.esQuery(ctx, index, exactQuery(docTypePackage, fieldPackageAttrName, c.query), 1)
+	if err != nil {
+		return "", err
+	}
+	var candidates []esHit
+	if len(hits) == 0 {
+		candidates, err = s.esQuery(ctx, index, exactQuery(docTypePackage, fieldPackagePname, c.query), 5)
 		if err != nil {
-			return errMsg(err.Error())
+			return "", err
 		}
-		if len(pnameCandidates) == 0 {
-			return errCode("NOT_FOUND", fmt.Sprintf("Package '%s' not found", name))
+		if len(candidates) == 0 {
+			return "", fail(codeNotFound, fmt.Sprintf("Package '%s' not found", c.query))
 		}
-		hits = []esHit{selectPackageHit(pnameCandidates)}
-		matchedVia = "pname"
+		hits = []esHit{selectPackageHit(candidates)}
 	}
 
-	src := hits[0].Source
-	attr := srcStr(src, "package_attr_name")
-	pname := srcStr(src, "package_pname")
-	info := []string{"Package: " + pname}
-	if attr != "" && attr != pname {
-		info = append(info, "Attribute: "+attr)
+	src := &hits[0].Source
+	info := []string{"Package: " + src.PackagePname}
+	if src.PackageAttrName != "" && src.PackageAttrName != src.PackagePname {
+		info = append(info, "Attribute: "+src.PackageAttrName)
 	}
-	info = append(info, "Version: "+srcStr(src, "package_pversion"))
-	if desc := srcStr(src, "package_description"); desc != "" {
-		info = append(info, "Description: "+desc)
+	info = append(info, "Version: "+src.PackagePversion)
+	if src.PackageDescription != "" {
+		info = append(info, "Description: "+src.PackageDescription)
 	}
-	if hp := srcStrList(src, "package_homepage"); len(hp) > 0 {
-		info = append(info, "Homepage: "+hp[0])
-	} else if hp := srcStr(src, "package_homepage"); hp != "" {
-		info = append(info, "Homepage: "+hp)
+	if len(src.PackageHomepage) > 0 {
+		info = append(info, "Homepage: "+src.PackageHomepage[0])
 	}
-	if lic := srcStrList(src, "package_license_set"); len(lic) > 0 {
-		info = append(info, "License: "+strings.Join(lic, ", "))
+	if len(src.PackageLicenseSet) > 0 {
+		info = append(info, "License: "+strings.Join(src.PackageLicenseSet, ", "))
 	}
-	if matchedVia == "pname" && len(pnameCandidates) > 1 {
-		if note := pnameDisambiguation(name, channel, attr, pname, pnameCandidates); note != "" {
+	if len(candidates) > 1 {
+		if note := pnameDisambiguation(c, src, candidates); note != "" {
 			info = append(info, "", note)
 		}
 	}
-	return strings.Join(info, "\n")
+	return strings.Join(info, "\n"), nil
 }
+
+func isCanonical(src *esSource) bool { return src.PackageAttrName == src.PackagePname }
 
 func selectPackageHit(candidates []esHit) esHit {
 	for _, h := range candidates {
-		if srcStr(h.Source, "package_attr_name") == srcStr(h.Source, "package_pname") {
+		if isCanonical(&h.Source) {
 			return h
 		}
 	}
-	sorted := append([]esHit(nil), candidates...)
-	sort.Slice(sorted, func(i, j int) bool {
-		ai, aj := srcStr(sorted[i].Source, "package_attr_name"), srcStr(sorted[j].Source, "package_attr_name")
-		if ai != aj {
-			return ai < aj
-		}
-		return srcStr(sorted[i].Source, "package_pname") < srcStr(sorted[j].Source, "package_pname")
+	return slices.MinFunc(candidates, func(a, b esHit) int {
+		return cmp.Or(
+			strings.Compare(a.Source.PackageAttrName, b.Source.PackageAttrName),
+			strings.Compare(a.Source.PackagePname, b.Source.PackagePname),
+		)
 	})
-	return sorted[0]
 }
 
-func pnameDisambiguation(name, channel, attr, pname string, candidates []esHit) string {
-	altSet := map[string]bool{}
-	for _, h := range candidates {
-		if a := srcStr(h.Source, "package_attr_name"); a != "" {
-			altSet[a] = true
-		}
-	}
-	chosenAttr := attr
-	if chosenAttr == "" {
-		chosenAttr = pname
-	}
-	var others []string
-	for a := range altSet {
-		if a != chosenAttr {
+func pnameDisambiguation(c infoCmd, chosen *esSource, candidates []esHit) string {
+	chosenAttr := firstNonEmpty(chosen.PackageAttrName, chosen.PackagePname)
+	others := make([]string, 0, len(candidates))
+	pickedCanonical := false
+	for i := range candidates {
+		h := &candidates[i].Source
+		if a := h.PackageAttrName; a != "" && a != chosenAttr && !slices.Contains(others, a) {
 			others = append(others, a)
 		}
+		pickedCanonical = pickedCanonical || (isCanonical(h) && h.PackagePname == c.query)
 	}
-	sort.Strings(others)
 	if len(others) == 0 {
 		return ""
 	}
-	pickedCanonical := false
-	for _, h := range candidates {
-		if srcStr(h.Source, "package_attr_name") == srcStr(h.Source, "package_pname") &&
-			srcStr(h.Source, "package_pname") == name {
-			pickedCanonical = true
-			break
-		}
-	}
+	slices.Sort(others)
 	chosenLabel := "a representative entry"
 	if pickedCanonical {
 		chosenLabel = "the canonical entry"
 	}
-	retry := fmt.Sprintf(`{"action": "info", "query": %q, "channel": %q}`, others[0], channel)
+	retry := fmt.Sprintf(`{"action": "info", "query": %q, "channel": %q}`, others[0], c.channel)
 	return fmt.Sprintf(
 		"Note: '%s' is a pname shared by multiple packages. Returned %s (%s). "+
 			"Other attributes with the same pname: %s. Pass an exact attribute to disambiguate, e.g. %s.",
-		name, chosenLabel, chosenAttr, strings.Join(others, ", "), retry)
+		c.query, chosenLabel, chosenAttr, strings.Join(others, ", "), retry)
 }
 
-func infoNixOSOption(ctx context.Context, index, name string) string {
-	return infoOption(ctx, index, name, nixosOptionType)
-}
-
-func infoHomeManagerOption(ctx context.Context, name, channel string) string {
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
-	}
-	return infoOption(ctx, index, name, homeManagerOptionType)
-}
-
-func infoOption(ctx context.Context, index, name, optionType string) string {
-	query := map[string]any{"bool": map[string]any{"must": []any{
-		map[string]any{"term": map[string]any{"type": optionType}},
-		map[string]any{"term": map[string]any{"option_name": name}},
-	}}}
-	hits, err := esQuery(ctx, index, query, 1)
+func (s *Server) infoHomeManager(ctx context.Context, c infoCmd) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
 	if err != nil {
-		return errMsg(err.Error())
+		return "", err
+	}
+	return s.infoOption(ctx, index, c.query, docTypeHomeManagerOption)
+}
+
+func (s *Server) infoOption(ctx context.Context, index, name, optionType string) (string, error) {
+	hits, err := s.esQuery(ctx, index, exactQuery(optionType, fieldOptionName, name), 1)
+	if err != nil {
+		return "", err
 	}
 	if len(hits) == 0 {
-		return errCode("NOT_FOUND", fmt.Sprintf("Option '%s' not found", name))
+		return "", fail(codeNotFound, fmt.Sprintf("Option '%s' not found", name))
 	}
-	src := hits[0].Source
-	info := []string{"Option: " + srcStr(src, "option_name")}
-	if optType := srcStr(src, "option_type"); optType != "" {
-		info = append(info, "Type: "+optType)
+	src := &hits[0].Source
+	info := []string{"Option: " + src.OptionName}
+	if src.OptionType != "" {
+		info = append(info, "Type: "+src.OptionType)
 	}
-	if desc := cleanOptionDesc(srcStr(src, "option_description")); desc != "" {
+	if desc := cleanOptionDesc(src.OptionDescription); desc != "" {
 		info = append(info, "Description: "+desc)
 	}
-	if def := srcStr(src, "option_default"); def != "" {
-		info = append(info, "Default: "+def)
+	if src.OptionDefault != "" {
+		info = append(info, "Default: "+src.OptionDefault)
 	}
-	if ex := srcStr(src, "option_example"); ex != "" {
-		info = append(info, "Example: "+ex)
+	if src.OptionExample != "" {
+		info = append(info, "Example: "+src.OptionExample)
 	}
-	return strings.Join(info, "\n")
+	return strings.Join(info, "\n"), nil
 }
 
-func statsHomeManagerOptions(ctx context.Context, channel string) string {
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
+func (s *Server) statsHomeManager(ctx context.Context, c statsCmd) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
+	if err != nil {
+		return "", err
 	}
-	optCount, err := esCount(ctx, index, map[string]any{"term": map[string]any{"type": homeManagerOptionType}})
-	if err != nil || optCount == 0 {
-		return errMsg("Failed to retrieve Home Manager statistics")
+	count, err := s.esCount(ctx, index, esTypeIs(docTypeHomeManagerOption))
+	if err != nil {
+		return "", upstreamError(nixosSearchService, err)
 	}
-	return fmt.Sprintf("Home Manager Statistics (%s):\n* Options: %s", channel, comma(optCount))
+	if count == 0 {
+		return "", fail(codeError, "Failed to retrieve Home Manager statistics")
+	}
+	return fmt.Sprintf("Home Manager Statistics (%s):\n* Options: %s", c.channel, comma(count)), nil
 }
 
-func statsNixOS(ctx context.Context, channel string) string {
-	channels := getChannels(ctx)
-	index, ok := channels[channel]
-	if !ok {
-		return errMsg(fmt.Sprintf("Invalid channel '%s'. %s", channel, channelSuggestions(ctx, channel)))
+func (s *Server) statsNixOS(ctx context.Context, c statsCmd) (string, error) {
+	index, err := s.channelIndex(ctx, c.channel)
+	if err != nil {
+		return "", err
 	}
-
 	var pkgCount, optCount int64
+	var pkgErr, optErr error
 	var wg sync.WaitGroup
-	safeGo(&wg, func() { pkgCount, _ = esCount(ctx, index, map[string]any{"term": map[string]any{"type": "package"}}) })
-	safeGo(&wg, func() {
-		optCount, _ = esCount(ctx, index, map[string]any{"term": map[string]any{"type": nixosOptionType}})
-	})
+	wg.Go(func() { pkgCount, pkgErr = s.esCount(ctx, index, esTypeIs(docTypePackage)) })
+	wg.Go(func() { optCount, optErr = s.esCount(ctx, index, esTypeIs(docTypeOption)) })
 	wg.Wait()
-	if pkgCount == 0 && optCount == 0 {
-		return errMsg("Failed to retrieve statistics")
+	if err := cmp.Or(pkgErr, optErr); err != nil {
+		return "", upstreamError(nixosSearchService, err)
 	}
-	return fmt.Sprintf("NixOS Statistics (%s):\n* Packages: %s\n* Options: %s", channel, comma(pkgCount), comma(optCount))
+	if pkgCount == 0 && optCount == 0 {
+		return "", fail(codeError, "Failed to retrieve statistics")
+	}
+	return fmt.Sprintf("NixOS Statistics (%s):\n* Packages: %s\n* Options: %s", c.channel, comma(pkgCount), comma(optCount)), nil
 }
+
+func joinTrimmed(lines []string) string { return strings.TrimSpace(strings.Join(lines, "\n")) }

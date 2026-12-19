@@ -2,194 +2,131 @@ package nixmcp
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"sort"
+	"net/http"
+	"net/url"
 	"strings"
-	"time"
 )
 
-func apiErrCode(err error) string {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "TIMEOUT"
-	}
-	return "API_ERROR"
-}
+const flakehubService = "FlakeHub"
 
-func searchFlakehub(ctx context.Context, query string, limit int) string {
-	status, body, err := httpGet(ctx, flakehubAPI+"/search", map[string]string{"q": query},
-		map[string]string{"Accept": "application/json"}, 15*time.Second)
-	if err != nil {
-		return errCode(apiErrCode(err), "FlakeHub API error: "+err.Error())
-	}
-	if status < 200 || status >= 300 {
-		return errCode("API_ERROR", fmt.Sprintf("FlakeHub API error: HTTP %d", status))
-	}
+func flakehubPage(org, project string) string { return flakehubWeb + "/flake/" + org + "/" + project }
+
+func (s *Server) searchFlakehub(ctx context.Context, c searchCmd) (string, error) {
 	var flakes []struct {
 		Org         string   `json:"org"`
 		Project     string   `json:"project"`
 		Description string   `json:"description"`
 		Labels      []string `json:"labels"`
 	}
-	if err := json.Unmarshal(body, &flakes); err != nil {
-		return errMsg(err.Error())
+	if err := s.fetchJSON(ctx, get(flakehubAPI+"/search", url.Values{"q": {c.query}}, jsonHeader, apiTimeout), &flakes); err != nil {
+		return "", upstreamError(flakehubService, err)
 	}
 	if len(flakes) == 0 {
-		return fmt.Sprintf("No flakes found on FlakeHub matching '%s'", query)
+		return fmt.Sprintf("No flakes found on FlakeHub matching '%s'", c.query), nil
 	}
-	if len(flakes) > limit {
-		flakes = flakes[:limit]
-	}
+	flakes = flakes[:min(len(flakes), c.limit)]
 
-	results := []string{fmt.Sprintf("Found %d flakes on FlakeHub matching '%s':\n", len(flakes), query)}
+	lines := make([]string, 0, 1+5*len(flakes))
+	lines = append(lines, fmt.Sprintf("Found %d flakes on FlakeHub matching '%s':\n", len(flakes), c.query))
 	for _, f := range flakes {
-		results = append(results, fmt.Sprintf("* %s/%s", f.Org, f.Project))
+		lines = append(lines, "* "+f.Org+"/"+f.Project)
 		if f.Description != "" {
-			results = append(results, "  "+truncate(strings.Join(strings.Fields(f.Description), " "), 200))
+			lines = append(lines, "  "+truncate(collapseSpace(f.Description), summaryWidth))
 		}
 		if len(f.Labels) > 0 {
-			n := min(len(f.Labels), 5)
-			results = append(results, "  Labels: "+strings.Join(f.Labels[:n], ", "))
+			lines = append(lines, "  Labels: "+strings.Join(f.Labels[:min(len(f.Labels), 5)], ", "))
 		}
-		results = append(results, fmt.Sprintf("  https://flakehub.com/flake/%s/%s", f.Org, f.Project))
-		results = append(results, "")
+		lines = append(lines, "  "+flakehubPage(f.Org, f.Project), "")
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	return joinTrimmed(lines), nil
 }
 
-func infoFlakehub(ctx context.Context, name string) string {
-	if !strings.Contains(name, "/") {
-		return errMsg("FlakeHub flake name must be in 'org/project' format (e.g., 'NixOS/nixpkgs')")
+func (s *Server) infoFlakehub(ctx context.Context, c infoCmd) (string, error) {
+	org, project, ok := strings.Cut(c.query, "/")
+	if !ok {
+		return "", fail(codeError, "FlakeHub flake name must be in 'org/project' format (e.g., 'NixOS/nixpkgs')")
 	}
-	parts := strings.SplitN(name, "/", 2)
-	org, project := parts[0], parts[1]
-
-	status, body, err := httpGet(ctx, fmt.Sprintf("%s/version/%s/%s/*", flakehubAPI, org, project), nil,
-		map[string]string{"Accept": "application/json"}, 15*time.Second)
-	if err != nil {
-		return errCode(apiErrCode(err), "FlakeHub API error: "+err.Error())
-	}
-	if status == 404 {
-		return errCode("NOT_FOUND", fmt.Sprintf("Flake '%s' not found on FlakeHub", name))
-	}
-	if status < 200 || status >= 300 {
-		return errCode("API_ERROR", fmt.Sprintf("FlakeHub API error: HTTP %d", status))
-	}
-
 	var vi struct {
 		Description       string `json:"description"`
 		SimplifiedVersion string `json:"simplified_version"`
 		Version           string `json:"version"`
 		Revision          string `json:"revision"`
-		CommitCount       *int64 `json:"commit_count"`
+		CommitCount       int64  `json:"commit_count"`
 		Visibility        string `json:"visibility"`
 		PublishedAt       string `json:"published_at"`
 		Mirrored          bool   `json:"mirrored"`
 		PrettyDownloadURL string `json:"pretty_download_url"`
 		DownloadURL       string `json:"download_url"`
 	}
-	if err := json.Unmarshal(body, &vi); err != nil {
-		return errMsg(err.Error())
+	err := s.fetchJSON(ctx, get(flakehubAPI+"/version/"+url.PathEscape(org)+"/"+url.PathEscape(project)+"/*", nil, jsonHeader, apiTimeout), &vi)
+	switch {
+	case hasStatus(err, http.StatusNotFound):
+		return "", fail(codeNotFound, fmt.Sprintf("Flake '%s' not found on FlakeHub", c.query))
+	case err != nil:
+		return "", upstreamError(flakehubService, err)
 	}
 
-	results := []string{fmt.Sprintf("FlakeHub Flake: %s/%s", org, project)}
+	lines := []string{"FlakeHub Flake: " + org + "/" + project}
 	if vi.Description != "" {
-		results = append(results, "Description: "+vi.Description)
+		lines = append(lines, "Description: "+vi.Description)
 	}
 	if v := firstNonEmpty(vi.SimplifiedVersion, vi.Version); v != "" {
-		results = append(results, "Latest Version: "+v)
+		lines = append(lines, "Latest Version: "+v)
 	}
 	if vi.Revision != "" {
-		results = append(results, "Revision: "+vi.Revision)
+		lines = append(lines, "Revision: "+vi.Revision)
 	}
-	if vi.CommitCount != nil && *vi.CommitCount != 0 {
-		results = append(results, "Commits: "+comma(*vi.CommitCount))
+	if vi.CommitCount != 0 {
+		lines = append(lines, "Commits: "+comma(vi.CommitCount))
 	}
 	if vi.Visibility != "" {
-		results = append(results, "Visibility: "+vi.Visibility)
+		lines = append(lines, "Visibility: "+vi.Visibility)
 	}
-	if vi.PublishedAt != "" {
-		if t, ok := parseISOTime(vi.PublishedAt); ok {
-			results = append(results, "Published: "+t.UTC().Format("2006-01-02 15:04")+" UTC")
-		}
+	if t, ok := parseISOTime(vi.PublishedAt); ok {
+		lines = append(lines, "Published: "+t.UTC().Format(dateTimeLayout)+" UTC")
 	}
 	if vi.Mirrored {
-		results = append(results, "Source: Mirrored from GitHub")
+		lines = append(lines, "Source: Mirrored from GitHub")
 	}
 	if dl := firstNonEmpty(vi.PrettyDownloadURL, vi.DownloadURL); dl != "" {
-		results = append(results, "Download: "+dl)
+		lines = append(lines, "Download: "+dl)
 	}
-	results = append(results, fmt.Sprintf("FlakeHub URL: https://flakehub.com/flake/%s/%s", org, project))
-	return strings.Join(results, "\n")
+	lines = append(lines, "FlakeHub URL: "+flakehubPage(org, project))
+	return strings.Join(lines, "\n"), nil
 }
 
-func statsFlakehub(ctx context.Context) string {
-	status, body, err := httpGet(ctx, flakehubAPI+"/flakes", nil, map[string]string{"Accept": "application/json"}, 15*time.Second)
-	if err != nil {
-		return errCode(apiErrCode(err), "FlakeHub API error: "+err.Error())
-	}
-	if status < 200 || status >= 300 {
-		return errCode("API_ERROR", fmt.Sprintf("FlakeHub API error: HTTP %d", status))
-	}
+func (s *Server) statsFlakehub(ctx context.Context, _ statsCmd) (string, error) {
 	var flakes []struct {
 		Org    string   `json:"org"`
 		Labels []string `json:"labels"`
 	}
-	if err := json.Unmarshal(body, &flakes); err != nil {
-		return errMsg(err.Error())
+	if err := s.fetchJSON(ctx, get(flakehubAPI+"/flakes", nil, jsonHeader, apiTimeout), &flakes); err != nil {
+		return "", upstreamError(flakehubService, err)
 	}
-
 	orgs := map[string]int{}
 	labels := map[string]int{}
 	for _, f := range flakes {
-		org := f.Org
-		if org == "" {
-			org = "unknown"
-		}
-		orgs[org]++
+		orgs[firstNonEmpty(f.Org, "unknown")]++
 		for _, l := range f.Labels {
 			labels[l]++
 		}
 	}
-
-	results := []string{
+	lines := []string{
 		"FlakeHub Statistics:",
 		"* Total flakes: " + comma(len(flakes)),
 		"* Organizations: " + comma(len(orgs)),
 		"* Top organizations:",
 	}
-	for _, kv := range topN(orgs, 5) {
-		results = append(results, fmt.Sprintf("  - %s: %s flakes", kv.key, comma(kv.val)))
+	for _, e := range topN(orgs, 5) {
+		lines = append(lines, "  - "+e.key+": "+comma(e.val)+" flakes")
 	}
 	if len(labels) > 0 {
-		results = append(results, "* Top labels:")
-		for _, kv := range topN(labels, 5) {
-			results = append(results, fmt.Sprintf("  - %s: %s flakes", kv.key, comma(kv.val)))
+		lines = append(lines, "* Top labels:")
+		for _, e := range topN(labels, 5) {
+			lines = append(lines, "  - "+e.key+": "+comma(e.val)+" flakes")
 		}
 	}
-	results = append(results, "\nFlakeHub URL: https://flakehub.com/")
-	return strings.Join(results, "\n")
-}
-
-type kv struct {
-	key string
-	val int
-}
-
-func topN(m map[string]int, n int) []kv {
-	out := make([]kv, 0, len(m))
-	for k, v := range m {
-		out = append(out, kv{k, v})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].val != out[j].val {
-			return out[i].val > out[j].val
-		}
-		return out[i].key < out[j].key
-	})
-	if len(out) > n {
-		out = out[:n]
-	}
-	return out
+	lines = append(lines, "\nFlakeHub URL: "+flakehubWeb+"/")
+	return strings.Join(lines, "\n"), nil
 }

@@ -10,26 +10,20 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type mcpRoot struct {
-	URI  string
-	Name string
-}
+const (
+	fileScheme       = "file"
+	rootsTimeout     = 5 * time.Second
+	rootsRemovedFrom = "2026-07-28"
+	currentDir       = "."
+)
+
+type mcpRoot struct{ URI string }
 
 func (r mcpRoot) path() string {
-	if strings.HasPrefix(r.URI, "file://") {
-		if u, err := url.Parse(r.URI); err == nil && u.Path != "" {
-			return u.Path
-		}
+	if u, err := url.Parse(r.URI); err == nil && u.Scheme == fileScheme && u.Path != "" {
+		return u.Path
 	}
 	return r.URI
-}
-
-func rootFromString(s string) (mcpRoot, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return mcpRoot{}, false
-	}
-	return mcpRoot{URI: s}, true
 }
 
 var rootHeaders = []string{"X-Repo-Root", "X-Mcp-Roots", "X-Mcp-Root", "Mcp-Roots", "Mcp-Root"}
@@ -39,8 +33,8 @@ func parseRootHeaders(h http.Header) []mcpRoot {
 	for _, name := range rootHeaders {
 		for _, v := range h.Values(name) {
 			for part := range strings.SplitSeq(v, ",") {
-				if r, ok := rootFromString(part); ok {
-					roots = append(roots, r)
+				if uri := strings.TrimSpace(part); uri != "" {
+					roots = append(roots, mcpRoot{URI: uri})
 				}
 			}
 		}
@@ -48,48 +42,46 @@ func parseRootHeaders(h http.Header) []mcpRoot {
 	return roots
 }
 
-func resolveRoots(ctx context.Context, req *mcp.CallToolRequest) []mcpRoot {
-	if req == nil {
-		return nil
-	}
-	if req.Extra != nil && req.Extra.Header != nil {
-		if roots := parseRootHeaders(req.Extra.Header); len(roots) > 0 {
+type rootLister interface {
+	roots(ctx context.Context) []mcpRoot
+}
+
+type requestRoots struct{ req *mcp.CallToolRequest }
+
+func (r requestRoots) roots(ctx context.Context) []mcpRoot {
+	if r.req.Extra != nil && r.req.Extra.Header != nil {
+		if roots := parseRootHeaders(r.req.Extra.Header); len(roots) > 0 {
 			return roots
 		}
 	}
-	if req.Session == nil {
+	if r.req.Session == nil || !rootsAllowed(r.req.Session.InitializeParams()) {
 		return nil
 	}
-
-	if !rootsAllowed(req.Session.InitializeParams()) {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, rootsTimeout)
 	defer cancel()
-	res, err := req.Session.ListRoots(ctx, &mcp.ListRootsParams{}) //nolint:staticcheck
-	if err != nil || res == nil {
+	res, err := r.req.Session.ListRoots(ctx, &mcp.ListRootsParams{}) //nolint:staticcheck
+	if err != nil {
+		logf("listing the client's roots: %v", err)
 		return nil
 	}
 	out := make([]mcpRoot, 0, len(res.Roots))
-	for _, r := range res.Roots {
-		out = append(out, mcpRoot{URI: r.URI, Name: r.Name})
+	for _, root := range res.Roots {
+		out = append(out, mcpRoot{URI: root.URI})
 	}
 	return out
 }
 
-func rootDir(ctx context.Context, req *mcp.CallToolRequest, explicit string) string {
+func rootDir(ctx context.Context, roots rootLister, explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	for _, r := range resolveRoots(ctx, req) {
+	for _, r := range roots.roots(ctx) {
 		if p := r.path(); p != "" {
 			return p
 		}
 	}
-	return "."
+	return currentDir
 }
-
-const rootsRemovedFrom = "2026-07-28"
 
 func rootsAllowed(ip *mcp.InitializeParams) bool {
 	if ip == nil || ip.Capabilities == nil || ip.ProtocolVersion >= rootsRemovedFrom {

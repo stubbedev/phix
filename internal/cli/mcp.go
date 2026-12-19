@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -50,6 +51,7 @@ Environment:
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			endpoint.Token = os.Getenv(mcpTokenEnv)
+			server := nixmcp.New(nixmcp.Effects{HTTP: nixmcp.NewHTTPClient(), Runner: nixmcp.ExecRunner{}, Now: time.Now})
 			if transport == nixmcp.Stdio {
 				for _, name := range []string{"addr", "path"} {
 					if cmd.Flags().Changed(name) {
@@ -59,7 +61,7 @@ Environment:
 				if endpoint.Token != "" {
 					return usage.Errorf("%s only applies to --transport http or sse; unset it for stdio", mcpTokenEnv)
 				}
-				return nixmcp.ServeStdio(cmd.Context(), a.console.Stdin, a.console.Stdout)
+				return server.ServeStdio(cmd.Context(), a.console.Stdin, a.console.Stdout)
 			}
 			if endpoint.Addr == "" {
 				return usage.Errorf("--addr: empty address")
@@ -70,7 +72,7 @@ Environment:
 			if !strings.HasPrefix(endpoint.Path, "/") {
 				return usage.Errorf("--path %q: must start with /", endpoint.Path)
 			}
-			return nixmcp.ServeNetwork(cmd.Context(), transport, endpoint)
+			return server.ServeNetwork(cmd.Context(), transport, endpoint)
 		},
 	}
 	fs := cmd.Flags()

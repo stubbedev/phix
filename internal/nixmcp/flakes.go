@@ -4,27 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"time"
 )
 
-var flakeIndexCache = &memo[string]{ttl: cacheTTL, loader: discoverFlakeIndex}
+const (
+	flakeIndexPrefix  = "latest-"
+	flakeIndexSuffix  = "-group-manual"
+	flakeIndexMinGen  = 44
+	flakeIndexMaxGen  = 64
+	flakeHitsPerFlake = 5
+	flakesUnavailable = "Flake indices not found. Flake search may be temporarily unavailable."
+)
 
-func discoverFlakeIndex(ctx context.Context) (string, error) {
-	const lo, hi = 44, 64
+func flakeIndexName(generation int) string {
+	return flakeIndexPrefix + strconv.Itoa(generation) + flakeIndexSuffix
+}
+
+func (s *Server) discoverFlakeIndex(ctx context.Context) (string, error) {
 	var mu sync.Mutex
 	best := -1
 	var wg sync.WaitGroup
-	for n := lo; n <= hi; n++ {
-		idx := fmt.Sprintf("latest-%d-group-manual", n)
-		safeGo(&wg, func() {
-			if c, err := esCount(ctx, idx, map[string]any{"term": map[string]any{"type": "package"}}); err == nil && c > 0 {
+	for gen := flakeIndexMinGen; gen <= flakeIndexMaxGen; gen++ {
+		wg.Go(func() {
+			if c, err := s.esCount(ctx, flakeIndexName(gen), esTypeIs(docTypePackage)); err == nil && c > 0 {
 				mu.Lock()
-				if n > best {
-					best = n
-				}
+				best = max(best, gen)
 				mu.Unlock()
 			}
 		})
@@ -33,7 +42,7 @@ func discoverFlakeIndex(ctx context.Context) (string, error) {
 	if best < 0 {
 		return "", errors.New("no flake index found")
 	}
-	return fmt.Sprintf("latest-%d-group-manual", best), nil
+	return flakeIndexName(best), nil
 }
 
 type flakeEntry struct {
@@ -42,7 +51,7 @@ type flakeEntry struct {
 	owner       string
 	repo        string
 	url         string
-	packages    map[string]bool
+	packages    map[string]struct{}
 }
 
 type flakeCollector struct {
@@ -50,40 +59,34 @@ type flakeCollector struct {
 	flakes map[string]*flakeEntry
 }
 
-func (c *flakeCollector) add(key string, e *flakeEntry) *flakeEntry {
-	if _, ok := c.flakes[key]; !ok {
-		c.flakes[key] = e
-		c.order = append(c.order, key)
+func (c *flakeCollector) add(key string, e flakeEntry) *flakeEntry {
+	if existing, ok := c.flakes[key]; ok {
+		return existing
 	}
-	return c.flakes[key]
+	e.packages = map[string]struct{}{}
+	c.flakes[key] = &e
+	c.order = append(c.order, key)
+	return &e
 }
 
-func (c *flakeCollector) addHit(src map[string]any) {
-	flakeName := strings.TrimSpace(srcStr(src, "flake_name"))
-	packagePname := srcStr(src, "package_pname")
-	if flakeName == "" && packagePname == "" {
+func (c *flakeCollector) addHit(src *esSource) {
+	flakeName := strings.TrimSpace(src.FlakeName)
+	if flakeName == "" && src.PackagePname == "" {
 		return
 	}
-	resolved, _ := src["flake_resolved"].(map[string]any)
-	owner, repo, urlv := srcStr(resolved, "owner"), srcStr(resolved, "repo"), srcStr(resolved, "url")
-	desc := firstNonEmpty(srcStr(src, "flake_description"), srcStr(src, "package_description"))
-	attrName := srcStr(src, "package_attr_name")
-
+	desc := firstNonEmpty(src.FlakeDescription, src.PackageDescription)
 	var entry *flakeEntry
-	switch {
-	case resolved != nil && (owner != "" || repo != "" || urlv != ""):
-		key, displayName := flakeKeyAndName(flakeName, packagePname, owner, repo, urlv)
-		entry = c.add(
-			key,
-			&flakeEntry{name: displayName, description: desc, owner: owner, repo: repo, url: urlv, packages: map[string]bool{}},
-		)
+	switch r := src.FlakeResolved; {
+	case r != nil && (r.Owner != "" || r.Repo != "" || r.URL != ""):
+		key, displayName := flakeKeyAndName(flakeName, src.PackagePname, r.Owner, r.Repo, r.URL)
+		entry = c.add(key, flakeEntry{name: displayName, description: desc, owner: r.Owner, repo: r.Repo, url: r.URL})
 	case flakeName != "":
-		entry = c.add(flakeName, &flakeEntry{name: flakeName, description: desc, packages: map[string]bool{}})
+		entry = c.add(flakeName, flakeEntry{name: flakeName, description: desc})
 	default:
 		return
 	}
-	if attrName != "" {
-		entry.packages[attrName] = true
+	if src.PackageAttrName != "" {
+		entry.packages[src.PackageAttrName] = struct{}{}
 	}
 }
 
@@ -93,9 +96,7 @@ func flakeKeyAndName(flakeName, packagePname, owner, repo, urlv string) (key, di
 		return owner + "/" + repo, firstNonEmpty(flakeName, repo, packagePname)
 	case urlv != "":
 		base := strings.TrimSuffix(strings.TrimRight(urlv, "/"), ".git")
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
-		}
+		base = base[strings.LastIndexByte(base, '/')+1:]
 		return urlv, firstNonEmpty(flakeName, base, packagePname)
 	default:
 		k := firstNonEmpty(flakeName, packagePname)
@@ -103,109 +104,89 @@ func flakeKeyAndName(flakeName, packagePname, owner, repo, urlv string) (key, di
 	}
 }
 
-func searchFlakes(ctx context.Context, query string, limit int) string {
-	var q map[string]any
+func flakeQuery(query string) esClause {
 	if strings.TrimSpace(query) == "" || query == "*" {
-		q = map[string]any{"match_all": map[string]any{}}
-	} else {
-		q = map[string]any{"bool": map[string]any{
-			"should": []any{
-				map[string]any{"match": map[string]any{"flake_name": map[string]any{"query": query, "boost": 3}}},
-				map[string]any{"match": map[string]any{"flake_description": map[string]any{"query": query, "boost": 2}}},
-				map[string]any{"match": map[string]any{"package_pname": map[string]any{"query": query, "boost": 1.5}}},
-				map[string]any{"match": map[string]any{"package_description": query}},
-				map[string]any{"wildcard": map[string]any{"flake_name": map[string]any{"value": "*" + query + "*", "boost": 2.5}}},
-				map[string]any{"wildcard": map[string]any{"package_pname": map[string]any{"value": "*" + query + "*", "boost": 1}}},
-				map[string]any{"prefix": map[string]any{"flake_name": map[string]any{"value": query, "boost": 2}}},
-			},
-			"minimum_should_match": 1,
-		}}
+		return esMatchAll()
 	}
+	return esBool{
+		Should: []esClause{
+			esMatchBoost(fieldFlakeName, query, 3),
+			esMatchBoost(fieldFlakeDescription, query, 2),
+			esMatchBoost(fieldPackagePname, query, 1.5),
+			esMatch(fieldPackageDescription, query),
+			esWildcardBoost(fieldFlakeName, "*"+query+"*", 2.5),
+			esWildcardBoost(fieldPackagePname, "*"+query+"*", 1),
+			esPrefixBoost(fieldFlakeName, query, 2),
+		},
+		MinimumShouldMatch: 1,
+	}.clause()
+}
 
-	idx, err := flakeIndexCache.get(ctx)
+func (s *Server) searchFlakes(ctx context.Context, c searchCmd) (string, error) {
+	idx, err := s.flakeIndex.get(ctx)
 	if err != nil {
-		return errMsg("Flake indices not found. Flake search may be temporarily unavailable.")
+		return "", failWith(codeError, flakesUnavailable, err)
+	}
+	hits, err := s.esSearch(ctx, idx, esSearchRequest{
+		Query: esBool{
+			Filter: []esClause{esTypeIs(docTypePackage)},
+			Must:   []esClause{flakeQuery(c.query)},
+		}.clause(),
+		Size:           c.limit * flakeHitsPerFlake,
+		TrackTotalHits: true,
+	})
+	switch {
+	case hasStatus(err, http.StatusNotFound):
+		return "", fail(codeError, flakesUnavailable)
+	case err != nil:
+		return "", upstreamError(nixosSearchService, err)
+	case len(hits.Hits) == 0:
+		return fmt.Sprintf("No flakes found matching '%s'", c.query), nil
 	}
 
-	searchQuery := map[string]any{"bool": map[string]any{
-		"filter": []any{map[string]any{"term": map[string]any{"type": "package"}}},
-		"must":   []any{q},
-	}}
-	resp, status, err := esPost(ctx, idx, "_search",
-		map[string]any{"query": searchQuery, "size": limit * 5, "track_total_hits": true}, 10*time.Second)
-	if err != nil {
-		return errMsg(err.Error())
-	}
-	if status == 404 {
-		return errMsg("Flake indices not found. Flake search may be temporarily unavailable.")
-	}
-	if status < 200 || status >= 300 {
-		return errMsg(fmt.Sprintf("API error: HTTP %d", status))
+	col := &flakeCollector{flakes: map[string]*flakeEntry{}}
+	for i := range hits.Hits {
+		col.addHit(&hits.Hits[i].Source)
 	}
 
-	hits := resp.Hits.Hits
-	total := resp.Hits.Total.Value
-	if len(hits) == 0 {
-		return fmt.Sprintf("No flakes found matching '%s'", query)
-	}
-
-	c := &flakeCollector{flakes: map[string]*flakeEntry{}}
-	for _, hit := range hits {
-		c.addHit(hit.Source)
-	}
-
-	var results []string
-	if total > int64(len(c.flakes)) {
-		results = append(results, fmt.Sprintf("Found %s matches (%d unique flakes) for '%s':\n", comma(total), len(c.flakes), query))
+	lines := make([]string, 0, 1+6*len(col.order))
+	if hits.Total.Value > int64(len(col.flakes)) {
+		lines = append(lines, fmt.Sprintf("Found %s matches (%d unique flakes) for '%s':\n", comma(hits.Total.Value), len(col.flakes), c.query))
 	} else {
-		results = append(results, fmt.Sprintf("Found %d flakes matching '%s':\n", len(c.flakes), query))
+		lines = append(lines, fmt.Sprintf("Found %d flakes matching '%s':\n", len(col.flakes), c.query))
 	}
-
-	for _, key := range c.order {
-		f := c.flakes[key]
-		results = append(results, "* "+f.name)
+	for _, key := range col.order {
+		f := col.flakes[key]
+		lines = append(lines, "* "+f.name)
 		if f.owner != "" && f.repo != "" {
-			results = append(results, "  Repository: "+f.owner+"/"+f.repo)
+			lines = append(lines, "  Repository: "+f.owner+"/"+f.repo)
 		} else if f.url != "" {
-			results = append(results, "  URL: "+f.url)
+			lines = append(lines, "  URL: "+f.url)
 		}
 		if f.description != "" {
-			results = append(results, "  "+truncate(f.description, 200))
+			lines = append(lines, "  "+truncate(f.description, 200))
 		}
 		if len(f.packages) > 0 {
-			pkgs := make([]string, 0, len(f.packages))
-			for p := range f.packages {
-				pkgs = append(pkgs, p)
-			}
-			sort.Strings(pkgs)
+			pkgs := slices.Sorted(maps.Keys(f.packages))
 			if len(pkgs) > 5 {
-				results = append(results, fmt.Sprintf("  Packages: %s, ... (%d total)", strings.Join(pkgs[:5], ", "), len(pkgs)))
+				lines = append(lines, fmt.Sprintf("  Packages: %s, ... (%d total)", strings.Join(pkgs[:5], ", "), len(pkgs)))
 			} else {
-				results = append(results, "  Packages: "+strings.Join(pkgs, ", "))
+				lines = append(lines, "  Packages: "+strings.Join(pkgs, ", "))
 			}
 		}
-		results = append(results, "")
+		lines = append(lines, "")
 	}
-	return strings.TrimSpace(strings.Join(results, "\n"))
+	return joinTrimmed(lines), nil
 }
 
-func statsFlakes(ctx context.Context) string {
-	idx, err := flakeIndexCache.get(ctx)
+func (s *Server) statsFlakes(ctx context.Context, _ statsCmd) (string, error) {
+	idx, err := s.flakeIndex.get(ctx)
 	if err != nil {
-		return errMsg("Flake indices not found")
+		return "", failWith(codeError, "Flake indices not found", err)
 	}
-	total, err := esCount(ctx, idx, map[string]any{"term": map[string]any{"type": "package"}})
+	total, err := s.esCount(ctx, idx, esTypeIs(docTypePackage))
 	if err != nil {
-		return errMsg("Flake indices not found")
+		return "", upstreamError(nixosSearchService, err)
 	}
-	return "NixOS Flakes Statistics:\n* Available packages: " + comma(total)
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
+	return "NixOS Flakes Statistics:\n* Available packages: " + comma(total), nil
 }

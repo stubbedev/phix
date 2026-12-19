@@ -4,99 +4,110 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 )
 
-func benchClient(body []byte) *http.Client {
-	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
-	})}
+type benchDoer string
+
+func (d benchDoer) Do(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(d)))}, nil
 }
 
-func withClient(b *testing.B, body []byte) {
-	old := httpClient
-	httpClient = benchClient(body)
-	b.Cleanup(func() { httpClient = old })
+func benchServer(body []byte) *Server {
+	clock := &fakeClock{t: time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)}
+	s := New(Effects{HTTP: benchDoer(body), Runner: &fakeRunner{}, Now: clock.now})
+	s.channels = newMemo(cacheTTL, clock.now, func(context.Context) (channelData, error) {
+		return channelData{resolved: map[string]string{channelUnstable: testIndex}}, nil
+	})
+	return s
 }
 
 func BenchmarkNoogleLoad(b *testing.B) {
-	withClient(b, noogleFixture(2000))
+	s := benchServer(noogleFixture(2000))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := loadNoogle(context.Background()); err != nil {
+		if _, err := s.loadNoogle(context.Background()); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkNoogleSearch(b *testing.B) {
-	withClient(b, noogleFixture(2000))
-	noogleCache = &memo[[]map[string]any]{loader: loadNoogle}
+	s := benchServer(noogleFixture(2000))
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = searchNoogle(context.Background(), "collect", 20)
+		if _, err := s.searchNoogle(context.Background(), searchCmd{query: "collect", limit: 20}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func BenchmarkNixdevLoad(b *testing.B) {
-	withClient(b, nixdevFixture(60, 3000))
+	s := benchServer(nixdevFixture(60, 3000))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := loadNixdev(context.Background()); err != nil {
+		if _, err := s.loadNixdev(context.Background()); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkNixdevSearch(b *testing.B) {
-	withClient(b, nixdevFixture(60, 3000))
-	nixdevCache = &memo[*nixdevIndex]{loader: loadNixdev}
+	s := benchServer(nixdevFixture(60, 3000))
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = searchNixdev(context.Background(), "flake packaging", 20)
+		if _, err := s.searchNixdev(context.Background(), searchCmd{query: "flake packaging", limit: 20}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func BenchmarkDarwinParse(b *testing.B) {
-	withClient(b, darwinFixture(1200))
+	s := benchServer(darwinFixture(1200))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := parseHTMLOptions(context.Background(), darwinURL, "", "", 5000); err != nil {
+		if _, err := s.loadDarwinOptions(context.Background()); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkDarwinSearch(b *testing.B) {
-	withClient(b, darwinFixture(1200))
+	s := benchServer(darwinFixture(1200))
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = searchHTMLSource(context.Background(), darwinURL, "nix-darwin", "option11", 20)
+		if _, err := s.searchDarwin(context.Background(), searchCmd{query: "option11", limit: 20}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func BenchmarkHTTPGetQuery(b *testing.B) {
-	withClient(b, []byte(`{}`))
+	s := benchServer([]byte(`{}`))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, err := httpGet(context.Background(), wikiAPI, map[string]string{
-			"action": "query", "list": "search", "srsearch": "home manager flakes",
-			"format": "json", "utf8": "1", "srlimit": "20",
-		}, map[string]string{"Accept": "application/json"}, 15*time.Second); err != nil {
+		c := get(wikiAPI, url.Values{
+			"action": {"query"}, "list": {"search"}, "srsearch": {"home manager flakes"},
+			"format": {"json"}, "utf8": {"1"}, "srlimit": {"20"},
+		}, jsonHeader, apiTimeout)
+		if err := s.fetch(context.Background(), c, func(r io.Reader) error {
+			_, err := io.Copy(io.Discard, r)
+			return err
+		}); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func BenchmarkSearchPackages(b *testing.B) {
-	withClient(b, esPackagesFixture(100))
-	channelMemo = &memo[channelData]{loader: func(context.Context) (channelData, error) {
-		return channelData{resolved: map[string]string{"unstable": "latest-48-nixos-unstable"}}, nil
-	}}
+	s := benchServer(esPackagesFixture(100))
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = searchNixOS(context.Background(), "pkg", "packages", 100, "unstable")
+		if _, err := s.searchNixOS(context.Background(), searchCmd{kind: searchPackages, query: "pkg", limit: 100, channel: channelUnstable}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

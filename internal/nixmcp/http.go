@@ -21,16 +21,16 @@ const (
 	SSE
 )
 
-var transportNames = []string{"stdio", "http", "sse"}
+var transportNames = nameTable[Transport]{"stdio", "http", "sse"}
 
 func TransportNames() []string { return slices.Clone(transportNames) }
 
 func ParseTransport(s string) (Transport, error) {
-	i := slices.Index(transportNames, s)
-	if i < 0 {
-		return 0, fmt.Errorf("transport %q: want one of %s", s, strings.Join(transportNames, ", "))
+	t, ok := transportNames.parse(s)
+	if !ok {
+		return 0, fmt.Errorf("transport %q: want one of %s", s, transportNames.list())
 	}
-	return Transport(i), nil
+	return t, nil
 }
 
 func (t Transport) String() string { return transportNames[t] }
@@ -45,8 +45,13 @@ func (t Transport) DefaultPath() string {
 const (
 	DefaultAddr = "127.0.0.1:8765"
 
-	sessionTTL      = 30 * time.Minute
-	shutdownTimeout = 5 * time.Second
+	sessionTTL        = 30 * time.Minute
+	shutdownTimeout   = 5 * time.Second
+	readHeaderTimeout = 10 * time.Second
+	healthPath        = "/healthz"
+	authScheme        = "Bearer"
+	headerMcpToken    = "X-Mcp-Token" //nolint:gosec
+	headerWWWAuth     = "WWW-Authenticate"
 )
 
 type Endpoint struct {
@@ -55,12 +60,8 @@ type Endpoint struct {
 	Token string
 }
 
-func ServeNetwork(ctx context.Context, t Transport, e Endpoint) error {
-	newServer, err := serverFactory()
-	if err != nil {
-		return err
-	}
-	getServer := func(*http.Request) *mcp.Server { return newServer() }
+func (s *Server) ServeNetwork(ctx context.Context, t Transport, e Endpoint) error {
+	getServer := func(*http.Request) *mcp.Server { return s.mcpServer() }
 	var handler http.Handler
 	switch t {
 	case StreamableHTTP:
@@ -78,12 +79,12 @@ func authMiddleware(want string, next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		got := strings.TrimPrefix(r.Header.Get(headerAuthorization), authScheme+" ")
 		if got == "" {
-			got = r.Header.Get("X-Mcp-Token")
+			got = r.Header.Get(headerMcpToken)
 		}
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set(headerWWWAuth, authScheme)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -94,12 +95,12 @@ func authMiddleware(want string, next http.Handler) http.Handler {
 func listen(ctx context.Context, t Transport, e Endpoint, handler http.Handler) error {
 	mux := http.NewServeMux()
 	mux.Handle(e.Path, authMiddleware(e.Token, handler))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+	mux.HandleFunc(healthPath, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(headerContentType, mimeJSON)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-	srv := &http.Server{Addr: e.Addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: e.Addr, Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 	shutdownErr := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
