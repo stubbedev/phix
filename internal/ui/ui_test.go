@@ -16,7 +16,7 @@ func TestPaint(t *testing.T) {
 	if got := (Style{}).Paint("x", Bold, Red); got != "x" {
 		t.Fatalf("plain Paint = %q", got)
 	}
-	if got := NewStyle(true, nil).Paint("x", Bold, Red); got != "\x1b[1;31mx\x1b[0m" {
+	if got := NewStyle(true, nil).Paint("x", Bold, Red); got != CSI+string(Bold)+";"+string(Red)+"mx"+reset {
 		t.Fatalf("colored Paint = %q", got)
 	}
 	if got := NewStyle(true, nil).Paint("", Bold); got != "" {
@@ -81,21 +81,21 @@ func TestDetect(t *testing.T) {
 	if DetectColor(f, env(nil)) {
 		t.Fatal("color on for a regular file")
 	}
-	if !DetectColor(f, env(map[string]string{"FORCE_COLOR": "1"})) {
-		t.Fatal("FORCE_COLOR ignored")
+	if !DetectColor(f, env(map[string]string{EnvForceColor: "1"})) {
+		t.Fatal(EnvForceColor + " ignored")
 	}
-	if DetectColor(f, env(map[string]string{"FORCE_COLOR": "1", "NO_COLOR": "1"})) {
-		t.Fatal("NO_COLOR does not win")
+	if DetectColor(f, env(map[string]string{EnvForceColor: "1", EnvNoColor: "1"})) {
+		t.Fatal(EnvNoColor + " does not win")
 	}
 }
 
 func TestIconsDoNotDependOnTheTerminal(t *testing.T) {
 	for _, vars := range []map[string]string{
 		nil,
-		{"TERM": "xterm-ghostty", "TERM_PROGRAM": "ghostty"},
-		{"TERM": "xterm-kitty"},
-		{"TERM": "tmux-256color", "TERM_PROGRAM": "tmux"},
-		{"TERM": "alacritty"},
+		{EnvTerm: "xterm-ghostty", "TERM_PROGRAM": "ghostty"},
+		{EnvTerm: "xterm-kitty"},
+		{EnvTerm: "tmux-256color", "TERM_PROGRAM": "tmux"},
+		{EnvTerm: "alacritty"},
 	} {
 		icons, err := DetectIcons(env(vars))
 		if err != nil || icons != &Unicode {
@@ -106,13 +106,13 @@ func TestIconsDoNotDependOnTheTerminal(t *testing.T) {
 
 func TestNerdFontsOptsIntoNerdIcons(t *testing.T) {
 	for value, want := range map[string]*Icons{"1": &Nerd, "yes": &Nerd, "0": &Unicode, "no": &Unicode} {
-		icons, err := DetectIcons(env(map[string]string{"NERD_FONTS": value, "TERM": "xterm-ghostty"}))
+		icons, err := DetectIcons(env(map[string]string{EnvNerdFonts: value, EnvTerm: "xterm-ghostty"}))
 		if err != nil || icons != want {
-			t.Fatalf("NERD_FONTS=%s picked %v (%v)", value, icons, err)
+			t.Fatalf(EnvNerdFonts+"=%s picked %v (%v)", value, icons, err)
 		}
 	}
-	if _, err := DetectIcons(env(map[string]string{"NERD_FONTS": "maybe"})); err == nil {
-		t.Fatal("NERD_FONTS=maybe was accepted")
+	if _, err := DetectIcons(env(map[string]string{EnvNerdFonts: "maybe"})); err == nil {
+		t.Fatal(EnvNerdFonts + "=maybe was accepted")
 	}
 }
 
@@ -184,7 +184,7 @@ func TestGutter(t *testing.T) {
 	if _, err := g.Write([]byte("plain\nwarning: careful\n")); err != nil {
 		t.Fatal(err)
 	}
-	bar := st.Paint("│", Gray) + " "
+	bar := gutterBar(st)
 	want := bar + st.Paint("plain", Faint) + "\n" + bar + st.Paint("!", Bold, Yellow) + " careful\n"
 	if out.String() != want {
 		t.Fatalf("verbose gutter = %q, want %q", out.String(), want)
