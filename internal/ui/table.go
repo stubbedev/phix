@@ -1,10 +1,9 @@
 package ui
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"io"
-	"strings"
 )
 
 const columnGap = "  "
@@ -27,32 +26,31 @@ func (t Table) Render(w io.Writer, s Style) error {
 			widths[i] = max(widths[i], Width(cell))
 		}
 	}
-	bw := bufio.NewWriter(w)
 	header := make([]string, len(t.Header))
 	for i, h := range t.Header {
 		header[i] = s.Paint(h, Bold)
 	}
-	writeRow(bw, header, widths)
+	out := appendRow(nil, header, widths)
 	for _, row := range t.Rows {
-		writeRow(bw, row, widths)
+		out = appendRow(out, row, widths)
 	}
-	if err := bw.Flush(); err != nil {
+	if _, err := w.Write(out); err != nil {
 		return fmt.Errorf("rendering a table: %w", err)
 	}
 	return nil
 }
 
-func writeRow(w *bufio.Writer, cells []string, widths []int) {
+func appendRow(out []byte, cells []string, widths []int) []byte {
 	last := len(cells) - 1
-	var line strings.Builder
 	for i, cell := range cells {
+		out = append(out, cell...)
 		if i == last {
-			line.WriteString(cell)
 			break
 		}
-		line.WriteString(PadRight(cell, widths[i]))
-		line.WriteString(columnGap)
+		for range widths[i] - Width(cell) {
+			out = append(out, ' ')
+		}
+		out = append(out, columnGap...)
 	}
-	w.WriteString(strings.TrimRight(line.String(), " "))
-	w.WriteByte('\n')
+	return append(bytes.TrimRight(out, " "), '\n')
 }

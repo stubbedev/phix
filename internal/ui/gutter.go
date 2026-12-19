@@ -13,17 +13,31 @@ import (
 
 type LineFormat func(st Style, line string) (string, bool)
 
+const failedWord = "failed"
+
 func Notable(st Style, line string) (string, bool) {
-	lower := strings.ToLower(line)
 	switch {
-	case strings.HasPrefix(lower, "warning:"):
-		return st.Paint(st.Icons().Warn, Bold, Yellow) + " " + strings.TrimSpace(line[len("warning:"):]), true
-	case strings.HasPrefix(lower, "error:"):
-		return st.Paint(st.Icons().Failed, Bold, Red) + " " + strings.TrimSpace(line[len("error:"):]), true
-	case strings.Contains(lower, "failed"):
+	case hasPrefixFold(line, WarningLabel):
+		return st.Paint(st.Icons().Warn, Bold, Yellow) + " " + strings.TrimSpace(line[len(WarningLabel):]), true
+	case hasPrefixFold(line, ErrorLabel):
+		return st.Paint(st.Icons().Failed, Bold, Red) + " " + strings.TrimSpace(line[len(ErrorLabel):]), true
+	case containsFold(line, failedWord):
 		return st.Paint(line, Red), true
 	}
 	return "", false
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func containsFold(s, word string) bool {
+	for i := 0; i+len(word) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(word)], word) {
+			return true
+		}
+	}
+	return false
 }
 
 func Verbosity(format LineFormat, verbose bool) LineFormat {
@@ -41,6 +55,7 @@ func Verbosity(format LineFormat, verbose bool) LineFormat {
 type Gutter struct {
 	w       io.Writer
 	st      Style
+	bar     string
 	format  LineFormat
 	partial []byte
 	out     bytes.Buffer
@@ -49,19 +64,21 @@ type Gutter struct {
 }
 
 func (p Printer) Gutter(format LineFormat) *Gutter {
-	return &Gutter{w: p.W, st: p.Style, format: format, shown: make(map[string]bool)}
+	return &Gutter{w: p.W, st: p.Style, bar: gutterBar(p.Style), format: format, shown: make(map[string]bool)}
 }
 
 func (g *Gutter) Write(b []byte) (int, error) {
 	g.partial = append(g.partial, b...)
+	rest := g.partial
 	for {
-		i := bytes.IndexByte(g.partial, '\n')
+		i := bytes.IndexByte(rest, '\n')
 		if i < 0 {
 			break
 		}
-		g.line(string(g.partial[:i]))
-		g.partial = g.partial[i+1:]
+		g.line(rest[:i])
+		rest = rest[i+1:]
 	}
+	g.partial = append(g.partial[:0], rest...)
 	if err := g.flush(); err != nil {
 		return 0, err
 	}
@@ -70,7 +87,7 @@ func (g *Gutter) Write(b []byte) (int, error) {
 
 func (g *Gutter) Close() error {
 	if len(g.partial) > 0 {
-		g.line(string(g.partial))
+		g.line(g.partial)
 		g.partial = nil
 	}
 	return g.flush()
@@ -80,7 +97,7 @@ func (g *Gutter) ShowHidden() error {
 	if len(g.hidden) == 0 {
 		return nil
 	}
-	g.emit(g.st.Paint("output:", Bold))
+	g.emit(g.st.Paint(hiddenHeader, Bold))
 	for _, line := range g.hidden {
 		g.emit(g.st.Paint(line, Faint))
 	}
@@ -88,8 +105,10 @@ func (g *Gutter) ShowHidden() error {
 	return g.flush()
 }
 
-func (g *Gutter) line(raw string) {
-	raw = Strip(strings.TrimRight(raw, "\r"))
+const hiddenHeader = "output:"
+
+func (g *Gutter) line(b []byte) {
+	raw := Strip(string(bytes.TrimRight(b, "\r")))
 	out, ok := g.format(g.st, strings.TrimSpace(raw))
 	if !ok {
 		g.hidden = append(g.hidden, raw)
@@ -103,12 +122,16 @@ func (g *Gutter) line(raw string) {
 }
 
 func (g *Gutter) emit(text string) {
-	g.out.WriteString(gutterLine(g.st, text) + "\n")
+	g.out.WriteString(g.bar)
+	g.out.WriteString(text)
+	g.out.WriteByte('\n')
 }
 
-func gutterLine(st Style, text string) string { return st.Paint("│", Gray) + " " + text }
+const gutterGlyph = "│"
 
-func (p Printer) Detail(text string) { fmt.Fprintln(p.W, gutterLine(p.Style, text)) }
+func gutterBar(st Style) string { return st.Paint(gutterGlyph, Gray) + " " }
+
+func (p Printer) Detail(text string) { fmt.Fprintln(p.W, gutterBar(p.Style)+text) }
 
 func (g *Gutter) flush() error {
 	if g.out.Len() == 0 {

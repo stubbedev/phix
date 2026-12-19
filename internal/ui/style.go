@@ -1,8 +1,8 @@
 package ui
 
 import (
-	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,8 +27,24 @@ const (
 )
 
 const (
-	csi   = "\x1b["
-	reset = csi + "0m"
+	escape     = '\x1b'
+	CSI        = string(escape) + "["
+	sgrEnd     = 'm'
+	reset      = CSI + "0" + string(sgrEnd)
+	HideCursor = CSI + "?25l"
+	ShowCursor = CSI + "?25h"
+	ClearToEnd = CSI + "J"
+	ClearLine  = CSI + "K"
+	SyncStart  = CSI + "?2026h"
+	SyncEnd    = CSI + "?2026l"
+)
+
+const (
+	EnvNoColor       = "NO_COLOR"
+	EnvForceColor    = "FORCE_COLOR"
+	EnvCliColorForce = "CLICOLOR_FORCE"
+	EnvTerm          = "TERM"
+	TermDumb         = "dumb"
 )
 
 type Style struct {
@@ -54,35 +70,35 @@ func (s Style) Paint(text string, attrs ...Attr) string {
 		return text
 	}
 	var b strings.Builder
-	b.Grow(len(text) + len(csi) + 3*len(attrs) + len(reset))
-	b.WriteString(csi)
+	b.Grow(len(text) + len(CSI) + 3*len(attrs) + len(reset))
+	b.WriteString(CSI)
 	for i, a := range attrs {
 		if i > 0 {
 			b.WriteByte(';')
 		}
 		b.WriteString(string(a))
 	}
-	b.WriteByte('m')
+	b.WriteByte(sgrEnd)
 	b.WriteString(text)
 	b.WriteString(reset)
 	return b.String()
 }
 
 func DetectColor(f *os.File, getenv func(string) string) bool {
-	if getenv("NO_COLOR") != "" {
+	if getenv(EnvNoColor) != "" {
 		return false
 	}
-	if getenv("FORCE_COLOR") != "" || getenv("CLICOLOR_FORCE") != "" {
+	if getenv(EnvForceColor) != "" || getenv(EnvCliColorForce) != "" {
 		return true
 	}
-	if getenv("TERM") == "dumb" {
+	if getenv(EnvTerm) == TermDumb {
 		return false
 	}
 	return term.IsTerminal(int(f.Fd()))
 }
 
 func Strip(s string) string {
-	if !strings.Contains(s, "\x1b") {
+	if strings.IndexByte(s, escape) < 0 {
 		return s
 	}
 	var b strings.Builder
@@ -99,7 +115,20 @@ func Strip(s string) string {
 }
 
 func Width(s string) int {
-	return utf8.RuneCountInString(Strip(s))
+	n := 0
+	for {
+		i := strings.IndexByte(s, escape)
+		if i < 0 {
+			return n + utf8.RuneCountInString(s)
+		}
+		n += utf8.RuneCountInString(s[:i])
+		if e := escapeLen(s[i:]); e > 0 {
+			s = s[i+e:]
+			continue
+		}
+		n++
+		s = s[i+1:]
+	}
 }
 
 func Truncate(s string, width int) string {
@@ -128,7 +157,7 @@ func Truncate(s string, width int) string {
 		visible++
 		i += size
 	}
-	b.WriteString("…")
+	b.WriteString(Ellipsis)
 	if styled {
 		b.WriteString(reset)
 	}
@@ -136,17 +165,24 @@ func Truncate(s string, width int) string {
 }
 
 func PadRight(s string, width int) string {
-	if gap := width - Width(s); gap > 0 {
-		return s + strings.Repeat(" ", gap)
+	gap := width - Width(s)
+	if gap <= 0 {
+		return s
 	}
-	return s
+	var b strings.Builder
+	b.Grow(len(s) + gap)
+	b.WriteString(s)
+	for range gap {
+		b.WriteByte(' ')
+	}
+	return b.String()
 }
 
 func escapeLen(s string) int {
-	if !strings.HasPrefix(s, csi) {
+	if !strings.HasPrefix(s, CSI) {
 		return 0
 	}
-	for i := len(csi); i < len(s); i++ {
+	for i := len(CSI); i < len(s); i++ {
 		if c := s[i]; c >= 0x40 && c <= 0x7e {
 			return i + 1
 		}
@@ -154,31 +190,54 @@ func escapeLen(s string) int {
 	return len(s)
 }
 
-const byteUnit = 1024
+const (
+	Ellipsis    = "…"
+	byteUnit    = 1024
+	byteSymbol  = " B"
+	unitPrefix  = "KMGTP"
+	unitSuffix  = "iB"
+	unitSep     = " / "
+	maxExponent = len(unitPrefix) - 1
+	numberBuf   = 48
+)
 
 func Bytes(n int64) string {
-	sign := ""
+	var buf [numberBuf]byte
+	b := buf[:0]
 	if n < 0 {
-		sign, n = "-", -n
+		b = append(b, '-')
+		n = -n
 	}
 	if n < byteUnit {
-		return fmt.Sprintf("%s%d B", sign, n)
+		return string(append(strconv.AppendInt(b, n, 10), byteSymbol...))
 	}
 	exp := byteExponent(n)
-	return fmt.Sprintf("%s%.2f %s", sign, scaleBytes(n, exp), byteSuffix(exp))
+	b = strconv.AppendFloat(b, scaleBytes(n, exp), 'f', 2, 64)
+	return string(appendUnit(b, exp))
 }
 
 func ByteProgress(done, total int64) string {
+	var buf [numberBuf]byte
 	if total < byteUnit {
-		return fmt.Sprintf("%d / %d B", done, total)
+		b := strconv.AppendInt(buf[:0], done, 10)
+		b = append(b, unitSep...)
+		b = strconv.AppendInt(b, total, 10)
+		return string(append(b, byteSymbol...))
 	}
 	exp := byteExponent(total)
-	return fmt.Sprintf("%.1f / %.1f %s", scaleBytes(done, exp), scaleBytes(total, exp), byteSuffix(exp))
+	b := strconv.AppendFloat(buf[:0], scaleBytes(done, exp), 'f', 1, 64)
+	b = append(b, unitSep...)
+	b = strconv.AppendFloat(b, scaleBytes(total, exp), 'f', 1, 64)
+	return string(appendUnit(b, exp))
+}
+
+func appendUnit(b []byte, exp int) []byte {
+	return append(append(append(b, ' '), unitPrefix[exp]), unitSuffix...)
 }
 
 func byteExponent(n int64) int {
 	exp := 0
-	for value := float64(n) / byteUnit; value >= byteUnit && exp < 4; value /= byteUnit {
+	for value := float64(n) / byteUnit; value >= byteUnit && exp < maxExponent; value /= byteUnit {
 		exp++
 	}
 	return exp
@@ -192,19 +251,25 @@ func scaleBytes(n int64, exp int) float64 {
 	return value
 }
 
-func byteSuffix(exp int) string {
-	return string("KMGTP"[exp]) + "iB"
+var durationUnits = [...]struct {
+	size  int64
+	label byte
+}{
+	{86400, 'd'},
+	{3600, 'h'},
+	{60, 'm'},
+	{1, 's'},
 }
 
 func Duration(d time.Duration) string {
 	secs := int64(max(d, 0) / time.Second)
-	switch {
-	case secs < 60:
-		return fmt.Sprintf("%ds", secs)
-	case secs < 3600:
-		return fmt.Sprintf("%dm%ds", secs/60, secs%60)
-	case secs < 86400:
-		return fmt.Sprintf("%dh%dm", secs/3600, secs%3600/60)
+	var buf [numberBuf]byte
+	for i, u := range durationUnits[:len(durationUnits)-1] {
+		if secs >= u.size {
+			next := durationUnits[i+1]
+			b := append(strconv.AppendInt(buf[:0], secs/u.size, 10), u.label)
+			return string(append(strconv.AppendInt(b, secs%u.size/next.size, 10), next.label))
+		}
 	}
-	return fmt.Sprintf("%dd%dh", secs/86400, secs%86400/3600)
+	return string(append(strconv.AppendInt(buf[:0], secs, 10), durationUnits[len(durationUnits)-1].label))
 }

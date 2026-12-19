@@ -72,15 +72,25 @@ var Nerd = func() Icons {
 	return i
 }()
 
+const EnvNerdFonts = "NERD_FONTS"
+
+var nerdFontsChoice = map[string]*Icons{
+	"1":     &Nerd,
+	"true":  &Nerd,
+	"yes":   &Nerd,
+	"":      &Unicode,
+	"0":     &Unicode,
+	"false": &Unicode,
+	"no":    &Unicode,
+}
+
 func DetectIcons(getenv func(string) string) (*Icons, error) {
-	switch value := getenv("NERD_FONTS"); strings.ToLower(strings.TrimSpace(value)) {
-	case "1", "true", "yes":
-		return &Nerd, nil
-	case "", "0", "false", "no":
-		return &Unicode, nil
-	default:
-		return nil, fmt.Errorf("NERD_FONTS must be 1 or 0, got %q", value)
+	value := getenv(EnvNerdFonts)
+	icons, ok := nerdFontsChoice[strings.ToLower(strings.TrimSpace(value))]
+	if !ok {
+		return nil, fmt.Errorf("%s must be 1 or 0, got %q", EnvNerdFonts, value)
 	}
+	return icons, nil
 }
 
 func (i *Icons) With(icon, text string) string {

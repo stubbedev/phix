@@ -30,6 +30,12 @@ type Printer struct {
 type Mark int
 
 const (
+	askMark      = "?"
+	ErrorLabel   = "error:"
+	WarningLabel = "warning:"
+)
+
+const (
 	MarkStep Mark = iota + 1
 	MarkWarn
 	MarkDone
@@ -46,9 +52,9 @@ func (p Printer) Mark(m Mark) string {
 	case MarkDone:
 		return p.Style.Paint(p.Style.Icons().Done, Bold, Green)
 	case MarkAsk:
-		return p.Style.Paint("?", Bold, Cyan)
+		return p.Style.Paint(askMark, Bold, Cyan)
 	}
-	return p.Style.Paint("error:", Bold, Red)
+	return p.Style.Paint(ErrorLabel, Bold, Red)
 }
 
 func (p Printer) Step(format string, args ...any) { p.line(MarkStep, format, args...) }
