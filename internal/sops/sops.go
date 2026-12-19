@@ -16,6 +16,7 @@ import (
 
 	"github.com/stubbedev/phix/internal/agekey"
 	"github.com/stubbedev/phix/internal/atomicfile"
+	"github.com/stubbedev/phix/internal/indent"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 	"github.com/stubbedev/phix/internal/usage"
@@ -63,6 +64,10 @@ func (s Store) sops(args ...[]string) proc.Cmd {
 		argv = append(argv, a...)
 	}
 	return s.Console.Cmd(argv...)
+}
+
+func (s Store) runIndented(ctx context.Context, cmd proc.Cmd) error {
+	return indent.Run(ctx, proc.RunnerFunc(proc.Run), s.Console.Log(), cmd, sopsFormat)
 }
 
 func secretLabel(name string) string { return SecretsDir + "/" + name }
@@ -162,7 +167,7 @@ func (s Store) Rotate(ctx context.Context, path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("rotating %s: not a regular file", path)
 	}
-	return s.Console.RunIndented(ctx, s.sops([]string{flagRotate, flagInPlace}, binaryMode, []string{path}), sopsFormat)
+	return s.runIndented(ctx, s.sops([]string{flagRotate, flagInPlace}, binaryMode, []string{path}))
 }
 
 func ParsePipedValue(data []byte) ([]byte, error) {
@@ -336,7 +341,7 @@ func restore(saved []savedFile) error {
 func (s Store) rewrap(ctx context.Context, secrets []savedFile) error {
 	for _, f := range secrets {
 		s.Console.Out().Step("Re-wrapping %s", filepath.Base(f.path))
-		if err := s.Console.RunIndented(ctx, s.sops([]string{verbUpdateKeys, flagYes}, binaryInput, []string{f.path}), sopsFormat); err != nil {
+		if err := s.runIndented(ctx, s.sops([]string{verbUpdateKeys, flagYes}, binaryInput, []string{f.path})); err != nil {
 			return fmt.Errorf("re-wrapping %s: %w", filepath.Base(f.path), err)
 		}
 	}

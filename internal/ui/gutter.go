@@ -2,13 +2,9 @@ package ui
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/stubbedev/phix/internal/proc"
 )
 
 type LineFormat func(st Style, line string) (string, bool)
@@ -143,15 +139,4 @@ func (g *Gutter) flush() error {
 		return fmt.Errorf("writing command output: %w", err)
 	}
 	return nil
-}
-
-func (c Console) RunIndented(ctx context.Context, cmd proc.Cmd, format LineFormat) error {
-	g := c.Log().Gutter(format)
-	cmd.Stdout, cmd.Stderr = g, g
-	runErr := proc.Run(ctx, cmd)
-	closeErr := g.Close()
-	if runErr != nil {
-		closeErr = errors.Join(closeErr, g.ShowHidden())
-	}
-	return errors.Join(runErr, closeErr)
 }
