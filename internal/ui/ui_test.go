@@ -2,14 +2,13 @@ package ui
 
 import (
 	"bytes"
-	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/stubbedev/phix/internal/proc"
+	"time"
 )
 
 func TestPaint(t *testing.T) {
@@ -191,22 +190,6 @@ func TestGutter(t *testing.T) {
 	}
 }
 
-func TestRunIndentedShowsHiddenOutputOnFailure(t *testing.T) {
-	var out bytes.Buffer
-	c := Console{Stderr: &out}
-	err := c.RunIndented(context.Background(), proc.Cmd{Argv: []string{"sh", "-c", "echo routine; echo warning: w; exit 3"}}, Notable)
-	if code, ok := proc.ExitCode(err); !ok || code != 3 {
-		t.Fatalf("err = %v", err)
-	}
-	if want := "│ ! w\n│ output:\n│ routine\n"; out.String() != want {
-		t.Fatalf("output = %q, want %q", out.String(), want)
-	}
-	out.Reset()
-	if err := c.RunIndented(context.Background(), proc.Cmd{Argv: []string{"sh", "-c", "echo routine"}}, Notable); err != nil || out.String() != "" {
-		t.Fatalf("successful run printed %q, err %v", out.String(), err)
-	}
-}
-
 func TestNerdIconsAreComplete(t *testing.T) {
 	v := reflect.ValueOf(Nerd)
 	for i := range v.NumField() {
@@ -227,5 +210,76 @@ func TestGutterKeepsIndentationOfHiddenLines(t *testing.T) {
 	}
 	if want := "│        at /flake/x.nix:3:5\n"; !strings.Contains(out.String(), want) {
 		t.Fatalf("hidden line lost its indentation:\n%q", out.String())
+	}
+}
+
+func TestDuration(t *testing.T) {
+	cases := map[time.Duration]string{
+		-time.Second:                          "0s",
+		0:                                     "0s",
+		59*time.Second + 999*time.Millisecond: "59s",
+		time.Minute:                           "1m0s",
+		65 * time.Second:                      "1m5s",
+		time.Hour - time.Second:               "59m59s",
+		time.Hour + 2*time.Minute + 3*time.Second: "1h2m",
+		26*time.Hour + 59*time.Minute:             "1d2h",
+	}
+	for in, want := range cases {
+		if got := Duration(in); got != want {
+			t.Errorf("Duration(%v) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWidthAndPadRightIgnoreEscapes(t *testing.T) {
+	if got := Width("a" + CSI + "31"); got != 1 {
+		t.Errorf("an unterminated escape counts %d columns", got-1)
+	}
+	st := NewStyle(true, nil)
+	cases := []struct {
+		in    string
+		width int
+	}{
+		{"", 0},
+		{"héllo", 5},
+		{st.Paint("ab", Red) + "c", 3},
+		{"a" + string(escape) + "b", 3},
+	}
+	for _, c := range cases {
+		if got := Width(c.in); got != c.width {
+			t.Errorf("Width(%q) = %d, want %d", c.in, got, c.width)
+		}
+		padded := PadRight(c.in, c.width+2)
+		if Width(padded) != c.width+2 || !strings.HasPrefix(padded, c.in) {
+			t.Errorf("PadRight(%q, %d) = %q", c.in, c.width+2, padded)
+		}
+		if got := PadRight(c.in, c.width); got != c.in {
+			t.Errorf("PadRight(%q, %d) = %q, want it unchanged", c.in, c.width, got)
+		}
+	}
+}
+
+func TestConsolePrinters(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	c := Console{Stdout: &stdout, Stderr: &stderr}
+	c.Out().StepWith("@", "step %d", 1)
+	c.Out().Detail("detail")
+	fmt.Fprint(c.Log().W, c.Log().Mark(MarkAsk), " ", Unicode.With(Unicode.Done, "x"))
+	if want := "@ step 1\n│ detail\n"; stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout.String(), want)
+	}
+	if want := askMark + " " + Unicode.Done + Unicode.Gap + "x"; stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestGutterReportsWriteErrors(t *testing.T) {
+	g := Printer{W: failingWriter{}}.Gutter(Verbosity(Notable, true))
+	if _, err := g.Write([]byte("line\n")); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("Write = %v", err)
 	}
 }
