@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -114,8 +113,6 @@ func signalName(s syscall.Signal) string {
 type process struct {
 	pid  int
 	role string
-	cmd  *exec.Cmd
-	done bool
 }
 
 func lookPath(name, pathEnv string, fallback []string) (string, error) {

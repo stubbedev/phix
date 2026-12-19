@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -255,6 +256,7 @@ func (m *Manager) serviceEnded(st *state, es exitStatus) {
 func (m *Manager) scheduleRestart(st *state, result Result) {
 	s := st.u.Service
 	st.result = result
+	st.env = nil
 	m.closeNotifier(st)
 	m.setState(st, StateActivating, SubAutoRestart)
 	m.ulog(st, "Scheduled restart in %s (result: %s)", s.RestartDelay, result)
@@ -275,6 +277,7 @@ func (m *Manager) scheduleRestart(st *state, result Result) {
 
 func (m *Manager) finalize(st *state, result Result) {
 	m.closeNotifier(st)
+	st.env = nil
 	st.result = result
 	st.statusText = ""
 	if result == ResultSuccess || result == ResultCondition {
@@ -502,7 +505,6 @@ func (m *Manager) runSeq(st *state, cmds []unit.Command, role string, done func(
 }
 
 func (m *Manager) exited(st *state, p *process, es exitStatus) {
-	p.done = true
 	switch p {
 	case st.main:
 		st.main = nil
@@ -512,6 +514,9 @@ func (m *Manager) exited(st *state, p *process, es exitStatus) {
 		m.mainExited(st, es)
 	case st.control:
 		st.control = nil
+		if !groupAlive(p.pid) {
+			st.groups = slices.DeleteFunc(st.groups, func(g int) bool { return g == p.pid })
+		}
 		if !controlSucceeded(es) {
 			m.ulog(st, "Process %d (%s) %s", p.pid, p.role, es)
 		}
@@ -603,7 +608,7 @@ func (m *Manager) spawn(st *state, role string, c unit.Command) (*process, error
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting %s: %w", proc.Quote(argv), err)
 	}
-	p := &process{pid: cmd.Process.Pid, role: role, cmd: cmd}
+	p := &process{pid: cmd.Process.Pid, role: role}
 	st.groups = append(st.groups, p.pid)
 	m.ulog(st, "Started %s (pid %d): %s", role, p.pid, proc.Quote(argv))
 	go func() {

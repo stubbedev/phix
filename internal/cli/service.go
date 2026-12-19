@@ -200,18 +200,19 @@ func stateText(s supervisor.UnitStatus) string {
 }
 
 func writeStatusTable(w io.Writer, st ui.Style, statuses []supervisor.UnitStatus, now time.Time) error {
-	t := ui.Table{Header: []string{"UNIT", "STATE", "SINCE", "DETAIL"}}
-	for _, s := range statuses {
+	t := ui.Table{Header: []string{"UNIT", "STATE", "SINCE", "DETAIL"}, Rows: make([][]string, len(statuses))}
+	cells := make([]string, len(t.Header)*len(statuses))
+	for i, s := range statuses {
 		since := ""
 		if !s.Since.IsZero() && s.LoadError == "" {
 			since = ui.Duration(now.Sub(s.Since)) + " ago"
 		}
-		t.Rows = append(t.Rows, []string{
-			st.Paint(s.Name, ui.Bold),
-			st.Paint(stateText(s), stateAttr(s)),
-			since,
-			unitDetail(st, s, now),
-		})
+		row := cells[i*len(t.Header) : (i+1)*len(t.Header) : (i+1)*len(t.Header)]
+		row[0] = st.Paint(s.Name, ui.Bold)
+		row[1] = st.Paint(stateText(s), stateAttr(s))
+		row[2] = since
+		row[3] = unitDetail(st, s, now)
+		t.Rows[i] = row
 	}
 	return t.Render(w, st)
 }

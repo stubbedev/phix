@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -326,7 +325,7 @@ func (m *Manager) status(args []string) Response {
 		for n := range m.set.Errors {
 			names = append(names, n)
 		}
-		slices.SortFunc(names, func(a, b unit.Name) int { return strings.Compare(a.String(), b.String()) })
+		slices.SortFunc(names, unit.Compare)
 	}
 	want := wanted(m.set)
 	out := make([]UnitStatus, 0, len(names))

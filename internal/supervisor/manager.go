@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,8 +108,11 @@ func buildGraph(units map[unit.Name]*unit.Unit) graph {
 }
 
 func sortedNames[V any](m map[unit.Name]V) []unit.Name {
-	names := slices.Collect(maps.Keys(m))
-	slices.SortFunc(names, func(a, b unit.Name) int { return strings.Compare(a.String(), b.String()) })
+	names := make([]unit.Name, 0, len(m))
+	for n := range m {
+		names = append(names, n)
+	}
+	slices.SortFunc(names, unit.Compare)
 	return names
 }
 
