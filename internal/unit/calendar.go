@@ -3,6 +3,7 @@ package unit
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
 	"time"
@@ -39,31 +40,69 @@ var weekdayNames = []struct {
 	{"Sun", "Sunday", time.Sunday},
 }
 
-type valueSet struct {
-	min     int
-	allowed []bool
+type field struct {
+	name   string
+	lo, hi int
 }
 
-func fullSet(lo, hi int) valueSet {
-	s := valueSet{min: lo, allowed: make([]bool, hi-lo+1)}
-	for i := range s.allowed {
-		s.allowed[i] = true
+var (
+	yearField   = field{"year", minYear, maxYear}
+	monthField  = field{"month", 1, 12}
+	dayField    = field{"day", 1, 31}
+	hourField   = field{"hour", 0, 23}
+	minuteField = field{"minute", 0, 59}
+	secondField = field{"second", 0, 59}
+)
+
+const (
+	setWords        = 4
+	twoDigitYearCut = 70
+)
+
+type valueSet struct {
+	min  int
+	bits [setWords]uint64
+}
+
+func emptySet(f field) valueSet { return valueSet{min: f.lo} }
+
+func fullSet(f field) valueSet {
+	s := emptySet(f)
+	for v := f.lo; v <= f.hi; v++ {
+		s.add(v)
 	}
 	return s
 }
 
-func singleSet(lo, hi, v int) valueSet {
-	s := valueSet{min: lo, allowed: make([]bool, hi-lo+1)}
-	s.allowed[v-lo] = true
+func singleSet(f field, v int) valueSet {
+	s := emptySet(f)
+	s.add(v)
 	return s
+}
+
+func (s *valueSet) add(v int) {
+	i := v - s.min
+	s.bits[i/64] |= 1 << (i % 64)
 }
 
 func (s valueSet) has(v int) bool {
 	i := v - s.min
-	return i >= 0 && i < len(s.allowed) && s.allowed[i]
+	return i >= 0 && i < setWords*64 && s.bits[i/64]&(1<<(i%64)) != 0
 }
 
-func (s valueSet) max() int { return s.min + len(s.allowed) - 1 }
+func (s valueSet) next(v int) (int, bool) {
+	i := max(v-s.min, 0)
+	for w := i / 64; w < setWords; w++ {
+		word := s.bits[w]
+		if w == i/64 {
+			word &^= 1<<(i%64) - 1
+		}
+		if word != 0 {
+			return s.min + w*64 + bits.TrailingZeros64(word), true
+		}
+	}
+	return 0, false
+}
 
 type Calendar struct {
 	spec     string
@@ -94,12 +133,12 @@ func ParseCalendar(spec string, local *time.Location) (Calendar, error) {
 func parseCalendar(spec string, local *time.Location) (Calendar, error) {
 	c := Calendar{
 		spec:     spec,
-		years:    fullSet(minYear, maxYear),
-		months:   fullSet(1, 12),
-		days:     fullSet(1, 31),
-		hours:    singleSet(0, 23, 0),
-		minutes:  singleSet(0, 59, 0),
-		seconds:  singleSet(0, 59, 0),
+		years:    fullSet(yearField),
+		months:   fullSet(monthField),
+		days:     fullSet(dayField),
+		hours:    singleSet(hourField, 0),
+		minutes:  singleSet(minuteField, 0),
+		seconds:  singleSet(secondField, 0),
 		location: local,
 	}
 	for i := range c.weekdays {
@@ -161,6 +200,9 @@ func timezoneToken(tok string) (*time.Location, bool) {
 func parseWeekdays(tok string) ([7]bool, error) {
 	var out [7]bool
 	for item := range strings.SplitSeq(tok, ",") {
+		if item == "" {
+			continue
+		}
 		lo, hi, isRange := strings.Cut(item, "..")
 		if !isRange {
 			lo, hi, isRange = strings.Cut(item, "-")
@@ -209,17 +251,19 @@ func (c *Calendar) parseDate(tok string) error {
 	default:
 		return fmt.Errorf("date %q: want [YEAR-]MONTH-DAY or [YEAR-]MONTH~DAY", tok)
 	}
+	dayOrder := ascending
+	if c.fromEnd {
+		dayOrder = descending
+	}
 	var err error
-	if c.years, err = parseComponent(parts[0], minYear, maxYear); err != nil {
-		return fmt.Errorf("year: %w", err)
+	if c.years, err = parseComponent(parts[0], yearField, ascending); err != nil {
+		return err
 	}
-	if c.months, err = parseComponent(parts[1], 1, 12); err != nil {
-		return fmt.Errorf("month: %w", err)
+	if c.months, err = parseComponent(parts[1], monthField, ascending); err != nil {
+		return err
 	}
-	if c.days, err = parseComponent(dayPart, 1, 31); err != nil {
-		return fmt.Errorf("day: %w", err)
-	}
-	return nil
+	c.days, err = parseComponent(dayPart, dayField, dayOrder)
+	return err
 }
 
 func (c *Calendar) parseTime(tok string) error {
@@ -234,85 +278,110 @@ func (c *Calendar) parseTime(tok string) error {
 		return fmt.Errorf("time %q: fractional seconds are not supported", tok)
 	}
 	var err error
-	if c.hours, err = parseComponent(parts[0], 0, 23); err != nil {
-		return fmt.Errorf("hour: %w", err)
+	if c.hours, err = parseComponent(parts[0], hourField, ascending); err != nil {
+		return err
 	}
-	if c.minutes, err = parseComponent(parts[1], 0, 59); err != nil {
-		return fmt.Errorf("minute: %w", err)
+	if c.minutes, err = parseComponent(parts[1], minuteField, ascending); err != nil {
+		return err
 	}
-	if c.seconds, err = parseComponent(parts[2], 0, 59); err != nil {
-		return fmt.Errorf("second: %w", err)
-	}
-	return nil
+	c.seconds, err = parseComponent(parts[2], secondField, ascending)
+	return err
 }
 
-func parseComponent(s string, lo, hi int) (valueSet, error) {
-	set := valueSet{min: lo, allowed: make([]bool, hi-lo+1)}
+type stepOrder int
+
+const (
+	ascending stepOrder = iota
+	descending
+)
+
+func parseComponent(s string, f field, order stepOrder) (valueSet, error) {
+	set := emptySet(f)
 	for item := range strings.SplitSeq(s, ",") {
 		base, stepText, hasStep := strings.Cut(item, "/")
-		step := 0
+		step := 1
 		if hasStep {
 			n, err := strconv.Atoi(stepText)
 			if err != nil || n <= 0 {
-				return valueSet{}, fmt.Errorf("%q: repetition %q is not a positive integer", item, stepText)
+				return valueSet{}, fmt.Errorf("%s %q: repetition %q is not a positive integer", f.name, item, stepText)
 			}
 			step = n
 		}
-		from, to := lo, hi
+		from, to := f.lo, f.hi
 		switch fromText, toText, isRange := strings.Cut(base, ".."); {
 		case base == "*":
 		case isRange:
 			var err error
-			if from, err = componentValue(fromText, lo, hi); err != nil {
+			if from, err = componentValue(fromText, f); err != nil {
 				return valueSet{}, err
 			}
-			if to, err = componentValue(toText, lo, hi); err != nil {
+			if to, err = componentValue(toText, f); err != nil {
 				return valueSet{}, err
 			}
 			if to < from {
-				return valueSet{}, fmt.Errorf("range %q runs backwards", base)
+				return valueSet{}, fmt.Errorf("%s range %q runs backwards", f.name, base)
 			}
 		default:
-			v, err := componentValue(base, lo, hi)
+			v, err := componentValue(base, f)
 			if err != nil {
 				return valueSet{}, err
 			}
-			from = v
-			if !hasStep {
+			switch {
+			case !hasStep:
+				from, to = v, v
+			case order == ascending:
+				from = v
+			default:
 				to = v
 			}
 		}
-		if step == 0 {
-			step = 1
+		if order == ascending {
+			for v := from; v <= to; v += step {
+				set.add(v)
+			}
+			continue
 		}
-		for v := from; v <= to; v += step {
-			set.allowed[v-lo] = true
+		for v := to; v >= from; v -= step {
+			set.add(v)
 		}
 	}
 	return set, nil
 }
 
-func componentValue(s string, lo, hi int) (int, error) {
+func componentValue(s string, f field) (int, error) {
 	v, err := strconv.Atoi(s)
 	if err != nil {
-		return 0, fmt.Errorf("%q is not a number", s)
+		return 0, fmt.Errorf("%s %q is not a number", f.name, s)
 	}
-	if v < lo || v > hi {
-		return 0, fmt.Errorf("%d is outside %d..%d", v, lo, hi)
+	if f == yearField && len(s) <= 2 {
+		v += 2000
+		if v >= 2000+twoDigitYearCut {
+			v -= 100
+		}
+	}
+	if v < f.lo || v > f.hi {
+		return 0, fmt.Errorf("%s %d is outside %d..%d", f.name, v, f.lo, f.hi)
 	}
 	return v, nil
 }
 
-func (c Calendar) dayMatches(t time.Time) bool {
-	if !c.weekdays[t.Weekday()] {
-		return false
+func daysIn(y int, m time.Month) int { return time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day() }
+
+func (c Calendar) nextDay(y int, m time.Month, d int, wd time.Weekday) (int, bool) {
+	last := daysIn(y, m)
+	for ; d <= last; d, wd = d+1, (wd+1)%7 {
+		if !c.weekdays[wd] {
+			continue
+		}
+		key := d
+		if c.fromEnd {
+			key = last - d + 1
+		}
+		if c.days.has(key) {
+			return d, true
+		}
 	}
-	day := t.Day()
-	if !c.fromEnd {
-		return c.days.has(day)
-	}
-	last := time.Date(t.Year(), t.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	return c.days.has(last - day + 1)
+	return 0, false
 }
 
 func (c Calendar) Next(after time.Time) (time.Time, bool) {
@@ -321,27 +390,42 @@ func (c Calendar) Next(after time.Time) (time.Time, bool) {
 	at := func(y int, mo time.Month, d, h, mi, s int) time.Time {
 		return time.Date(y, mo, d, h, mi, s, 0, loc)
 	}
-	for t.Year() <= c.years.max() {
+	for t.Year() <= maxYear {
 		prev := t
 		y, mo, d := t.Date()
 		h, mi, s := t.Clock()
+		ny, ok := c.years.next(y)
+		if !ok {
+			return time.Time{}, false
+		}
+		nmo, monthOK := c.months.next(int(mo))
+		nd, dayOK := c.nextDay(y, mo, d, t.Weekday())
+		nh, hourOK := c.hours.next(h)
+		nmi, minuteOK := c.minutes.next(mi)
+		ns, secondOK := c.seconds.next(s)
 		switch {
-		case !c.years.has(y):
-			if y < c.years.min {
-				t = at(c.years.min, 1, 1, 0, 0, 0)
-			} else {
-				t = at(y+1, 1, 1, 0, 0, 0)
-			}
-		case !c.months.has(int(mo)):
+		case ny != y:
+			t = at(ny, 1, 1, 0, 0, 0)
+		case !monthOK:
+			t = at(y+1, 1, 1, 0, 0, 0)
+		case nmo != int(mo):
+			t = at(y, time.Month(nmo), 1, 0, 0, 0)
+		case !dayOK:
 			t = at(y, mo+1, 1, 0, 0, 0)
-		case !c.dayMatches(t):
+		case nd != d:
+			t = at(y, mo, nd, 0, 0, 0)
+		case !hourOK:
 			t = at(y, mo, d+1, 0, 0, 0)
-		case !c.hours.has(h):
+		case nh != h:
+			t = at(y, mo, d, nh, 0, 0)
+		case !minuteOK:
 			t = at(y, mo, d, h+1, 0, 0)
-		case !c.minutes.has(mi):
+		case nmi != mi:
+			t = at(y, mo, d, h, nmi, 0)
+		case !secondOK:
 			t = at(y, mo, d, h, mi+1, 0)
-		case !c.seconds.has(s):
-			t = at(y, mo, d, h, mi, s+1)
+		case ns != s:
+			t = at(y, mo, d, h, mi, ns)
 		default:
 			return t, true
 		}

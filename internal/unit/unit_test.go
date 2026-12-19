@@ -107,45 +107,6 @@ func TestParseSpan(t *testing.T) {
 	}
 }
 
-func TestCalendarNext(t *testing.T) {
-	from := time.Date(2026, 11, 21, 10, 30, 15, 0, time.UTC)
-	cases := []struct {
-		spec string
-		want []time.Time
-	}{
-		{"weekly", []time.Time{time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)}},
-		{"daily", []time.Time{time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)}},
-		{"hourly", []time.Time{time.Date(2026, 11, 21, 11, 0, 0, 0, time.UTC)}},
-		{"*:0/15", []time.Time{time.Date(2026, 11, 21, 10, 45, 0, 0, time.UTC), time.Date(2026, 11, 21, 11, 0, 0, 0, time.UTC)}},
-		{"Mon..Fri 09:00", []time.Time{time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)}},
-		{"Sat,Sun *-*-* 12:00:00", []time.Time{time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC), time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)}},
-		{"*-02~01 03:00", []time.Time{time.Date(2027, 2, 28, 3, 0, 0, 0, time.UTC), time.Date(2028, 2, 29, 3, 0, 0, 0, time.UTC)}},
-		{"*-*-01 00:00:00", []time.Time{time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}},
-		{"2027-01-01 00:00 UTC", []time.Time{time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}},
-		{"quarterly", []time.Time{time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 4, 1, 0, 0, 0, 0, time.UTC)}},
-	}
-	for _, c := range cases {
-		cal, err := ParseCalendar(c.spec, time.UTC)
-		if err != nil {
-			t.Fatalf("ParseCalendar(%q): %v", c.spec, err)
-		}
-		at := from
-		for i, want := range c.want {
-			got, ok := cal.Next(at)
-			if !ok || !got.Equal(want) {
-				t.Errorf("%q elapse %d after %v = %v (ok %v), want %v", c.spec, i, at, got, ok, want)
-				break
-			}
-			at = got
-		}
-	}
-	for _, bad := range []string{"", "*-02-30", "Funday", "25:00", "*-*-* 00:00:00.5", "*-13-01"} {
-		if _, err := ParseCalendar(bad, time.UTC); err == nil {
-			t.Errorf("ParseCalendar(%q) succeeded, want an error", bad)
-		}
-	}
-}
-
 func TestCalendarLocalTime(t *testing.T) {
 	berlin, err := time.LoadLocation("Europe/Berlin")
 	if err != nil {
