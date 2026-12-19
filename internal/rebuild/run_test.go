@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/proc"
@@ -87,6 +88,7 @@ func (h *host) runtime(platform config.Platform) Runtime {
 		Runner:   h.runner,
 		Paths:    h.paths,
 		CacheDir: filepath.Join(h.dir, "cache"),
+		Now:      time.Now,
 	}
 }
 

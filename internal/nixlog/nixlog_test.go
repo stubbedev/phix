@@ -181,7 +181,7 @@ func TestLiveFrameDrawsWhileStreaming(t *testing.T) {
 	out := &watchedBuffer{writes: make(chan struct{}, 1)}
 	in, feed := io.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- NewRenderer(out, Config{Width: 80, Height: 20}).Consume(in) }()
+	go func() { done <- NewRenderer(out, Config{Width: 80, Height: 20, Now: time.Now}).Consume(in) }()
 	if _, err := io.WriteString(feed, strings.Join(lines[:split], "")); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestRedrawOverwritesInPlace(t *testing.T) {
 
 func TestPrintedLineKeepsFullWidthCharacter(t *testing.T) {
 	var out bytes.Buffer
-	r := NewRenderer(&out, Config{Width: 10, Height: 20})
+	r := NewRenderer(&out, Config{Width: 10, Height: 20, Now: time.Now})
 	r.print(strings.Repeat("x", 10))
 	r.print("short")
 	r.flush()
@@ -419,7 +419,7 @@ func TestPrintedLineKeepsFullWidthCharacter(t *testing.T) {
 
 func TestLiveWarningsAreFormattedOnce(t *testing.T) {
 	var out bytes.Buffer
-	r := NewRenderer(&out, Config{Width: 80, Height: 20})
+	r := NewRenderer(&out, Config{Width: 80, Height: 20, Now: time.Now})
 	warning := `@nix {"action":"msg","level":1,"msg":"\u001b[35;1mwarning:\u001b[0m Git tree '/etc/nixos/dotfiles' is dirty"}`
 	r.handle([]byte(warning))
 	r.handle([]byte(warning))
@@ -471,7 +471,7 @@ func TestParseInputDrvs(t *testing.T) {
 
 func TestMalformedLineIsReported(t *testing.T) {
 	var out bytes.Buffer
-	err := NewRenderer(&out, Config{}).Consume(strings.NewReader("@nix {broken\nplain\n"))
+	err := NewRenderer(&out, Config{Now: time.Now}).Consume(strings.NewReader("@nix {broken\nplain\n"))
 	if err == nil {
 		t.Fatal("Consume swallowed a malformed event")
 	}
@@ -482,7 +482,7 @@ func TestMalformedLineIsReported(t *testing.T) {
 
 func TestUnreadableDerivationIsReported(t *testing.T) {
 	var out bytes.Buffer
-	cfg := Config{Inputs: ReadInputDrvs}
+	cfg := Config{Inputs: ReadInputDrvs, Now: time.Now}
 	in := `@nix {"action":"msg","level":3,"msg":"this derivation will be built:"}` + "\n" +
 		`@nix {"action":"msg","level":3,"msg":"  ` + storepath.Dir + strings.Repeat("z", 32) + `-missing.drv"}` + "\n"
 	if err := NewRenderer(&out, cfg).Consume(strings.NewReader(in)); err == nil || !strings.Contains(err.Error(), "missing.drv") {
@@ -733,7 +733,7 @@ func TestPlainOutputIsWrittenOncePerRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var w countingWriter
-	if err := NewRenderer(&w, Config{BuildLogs: true}).Consume(bytes.NewReader(data)); err != nil {
+	if err := NewRenderer(&w, Config{BuildLogs: true, Now: time.Now}).Consume(bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 	if w.writes != 1 {

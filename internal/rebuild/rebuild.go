@@ -44,6 +44,7 @@ type Runtime struct {
 	Runner   proc.Runner
 	Paths    Paths
 	CacheDir string
+	Now      func() time.Time
 	Screen   ui.Size
 	Resize   <-chan ui.Size
 }
@@ -273,6 +274,7 @@ func nixBuild(ctx context.Context, rt Runtime, spec buildSpec) (string, error) {
 		BuildLogs: spec.buildLogs(),
 		Inputs:    nixlog.ReadInputDrvs,
 		Estimates: known,
+		Now:       rt.Now,
 	})
 	rendered := make(chan error, 1)
 	go func() {

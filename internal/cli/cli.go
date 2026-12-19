@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -169,6 +170,7 @@ func (a *App) runtime() (rebuild.Runtime, error) {
 		Runner:   a.runner,
 		Paths:    a.paths(cfg.Platform),
 		CacheDir: cacheDir,
+		Now:      time.Now,
 		Screen:   a.terminal.Screen,
 		Resize:   a.terminal.Resize,
 	}, nil

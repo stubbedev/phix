@@ -48,9 +48,6 @@ type Renderer struct {
 }
 
 func NewRenderer(w io.Writer, cfg Config) *Renderer {
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
 	r := &Renderer{
 		w:       w,
 		cfg:     cfg,
