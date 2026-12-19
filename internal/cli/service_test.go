@@ -15,6 +15,7 @@ import (
 
 	"github.com/stubbedev/phix/internal/supervisor"
 	"github.com/stubbedev/phix/internal/ui"
+	"github.com/stubbedev/phix/internal/unit"
 )
 
 func TestMain(m *testing.M) {
@@ -214,10 +215,10 @@ func BenchmarkWriteStatusTable(b *testing.B) {
 	for i := range statuses {
 		statuses[i] = supervisor.UnitStatus{
 			Name:        "svc-" + strconv.Itoa(i) + ".service",
-			Kind:        "service",
+			Kind:        unit.Service,
 			Description: "Service",
-			Active:      "active",
-			Sub:         "running",
+			Active:      supervisor.StateActive,
+			Sub:         supervisor.SubRunning,
 			Since:       now.Add(-time.Duration(i) * time.Minute),
 			MainPID:     1000 + i,
 		}

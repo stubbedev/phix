@@ -10,6 +10,8 @@ import (
 	"net"
 	"syscall"
 	"time"
+
+	"github.com/stubbedev/phix/internal/unit"
 )
 
 type Op string
@@ -51,24 +53,24 @@ type Change struct {
 }
 
 type UnitStatus struct {
-	Name        string    `json:"name"`
-	Kind        string    `json:"kind"`
-	Description string    `json:"description,omitempty"`
-	LoadError   string    `json:"load_error,omitempty"`
-	Fragment    string    `json:"fragment,omitempty"`
-	Active      string    `json:"active"`
-	Sub         string    `json:"sub"`
-	Since       time.Time `json:"since,omitzero"`
-	Result      string    `json:"result,omitempty"`
-	MainPID     int       `json:"main_pid,omitempty"`
-	StatusText  string    `json:"status_text,omitempty"`
-	Job         string    `json:"job,omitempty"`
-	Wanted      bool      `json:"wanted,omitempty"`
-	Ignored     []string  `json:"ignored,omitempty"`
-	Triggers    string    `json:"triggers,omitempty"`
-	Listen      []string  `json:"listen,omitempty"`
-	NextElapse  time.Time `json:"next_elapse,omitzero"`
-	LastTrigger time.Time `json:"last_trigger,omitzero"`
+	Name        string      `json:"name"`
+	Kind        unit.Kind   `json:"kind"`
+	Description string      `json:"description,omitempty"`
+	LoadError   string      `json:"load_error,omitempty"`
+	Fragment    string      `json:"fragment,omitempty"`
+	Active      ActiveState `json:"active"`
+	Sub         SubState    `json:"sub"`
+	Since       time.Time   `json:"since,omitzero"`
+	Result      Result      `json:"result,omitempty"`
+	MainPID     int         `json:"main_pid,omitempty"`
+	StatusText  string      `json:"status_text,omitempty"`
+	Job         Job         `json:"job,omitempty"`
+	Wanted      bool        `json:"wanted,omitempty"`
+	Ignored     []string    `json:"ignored,omitempty"`
+	Triggers    string      `json:"triggers,omitempty"`
+	Listen      []string    `json:"listen,omitempty"`
+	NextElapse  time.Time   `json:"next_elapse,omitzero"`
+	LastTrigger time.Time   `json:"last_trigger,omitzero"`
 }
 
 type Response struct {
@@ -93,7 +95,7 @@ const dialTimeout = 5 * time.Second
 
 func (c Client) dial(ctx context.Context) (net.Conn, error) {
 	d := net.Dialer{Timeout: dialTimeout}
-	conn, err := d.DialContext(ctx, "unix", c.socket)
+	conn, err := d.DialContext(ctx, unit.NetworkUnixStream.String(), c.socket)
 	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
 		return nil, fmt.Errorf("%w (no listener on %s)", ErrNotRunning, c.socket)
 	}

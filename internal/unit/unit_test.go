@@ -418,9 +418,9 @@ func TestLoadSocket(t *testing.T) {
 	}
 	s := u.Socket
 	want := []Listen{
-		{Kind: ListenStream, Unix: filepath.Join(tr.host.RuntimeDir, "tmux", "tmux-10123", "default")},
-		{Kind: ListenDatagram, Address: "127.0.0.1:5353"},
-		{Kind: ListenStream, Address: ":8080"},
+		{Network: NetworkUnixStream, Address: filepath.Join(tr.host.RuntimeDir, "tmux", "tmux-10123", "default")},
+		{Network: NetworkUDP, Address: "127.0.0.1:5353"},
+		{Network: NetworkTCP, Address: ":8080"},
 	}
 	if !reflect.DeepEqual(s.Listen, want) || s.SocketMode != 0o600 || s.DirectoryMode != 0o700 || s.Service != name(t, "tmux.service") || s.FDName != "tmux.socket" {
 		t.Errorf("socket = %+v", s)

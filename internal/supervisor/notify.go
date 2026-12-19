@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/stubbedev/phix/internal/unit"
 )
 
 const (
@@ -33,7 +35,8 @@ func (m *Manager) openNotifier(st *state) (*notifier, error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("removing the stale notify socket %s: %w", path, err)
 	}
-	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	network := unit.NetworkUnixDatagram.String()
+	conn, err := net.ListenUnixgram(network, &net.UnixAddr{Name: path, Net: network})
 	if err != nil {
 		return nil, fmt.Errorf("creating the notify socket %s: %w", path, err)
 	}
@@ -82,8 +85,8 @@ func (m *Manager) notified(st *state, msg string) {
 				m.ready(st)
 			}
 		case "RELOADING":
-			if value == "1" && st.active == stateActive {
-				m.setState(st, stateReloading, "reload-notify")
+			if value == "1" && st.active == StateActive {
+				m.setState(st, StateReloading, SubReloadNotify)
 			}
 		case "STATUS":
 			st.statusText = value
@@ -101,12 +104,12 @@ func (m *Manager) notified(st *state, msg string) {
 
 func (m *Manager) ready(st *state) {
 	switch {
-	case st.active == stateActivating && st.sub == "start" && !st.ready:
+	case st.active == StateActivating && st.sub == SubStart && !st.ready:
 		st.ready = true
 		m.startPost(st)
-	case st.active == stateReloading:
+	case st.active == StateReloading:
 		m.disarm(st)
-		m.setState(st, stateActive, "running")
+		m.setState(st, StateActive, SubRunning)
 		m.ulog(st, "Reloaded")
 		if st.reloadWaiter != nil {
 			st.reloadWaiter(nil)

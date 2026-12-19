@@ -47,6 +47,17 @@ func (k Kind) String() string {
 	return fmt.Sprintf("Kind(%d)", int(k))
 }
 
+func (k Kind) MarshalText() ([]byte, error) { return []byte(k.String()), nil }
+
+func (k *Kind) UnmarshalText(text []byte) error {
+	kind, ok := parseKind(string(text))
+	if !ok {
+		return fmt.Errorf("unknown unit type %q", text)
+	}
+	*k = kind
+	return nil
+}
+
 func (k Kind) Supported() bool {
 	return k == Service || k == Timer || k == Target || k == Socket
 }

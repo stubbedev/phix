@@ -48,7 +48,7 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 		ready(err)
 		return err
 	}
-	listener, err := net.Listen("unix", layout.Socket())
+	listener, err := net.Listen(unit.NetworkUnixStream.String(), layout.Socket())
 	if err != nil {
 		err = fmt.Errorf("listening on %s: %w", layout.Socket(), err)
 		ready(err)
@@ -337,15 +337,15 @@ func (m *Manager) status(args []string) Response {
 	for _, n := range names {
 		st := m.states[n]
 		if st == nil {
-			out = append(out, UnitStatus{Name: n.String(), Kind: n.Kind().String(), LoadError: m.set.Errors[n].Error(), Active: string(stateInactive), Sub: "dead"})
+			out = append(out, UnitStatus{Name: n.String(), Kind: n.Kind(), LoadError: m.set.Errors[n].Error(), Active: StateInactive, Sub: SubDead})
 			continue
 		}
 		s := UnitStatus{
 			Name:        n.String(),
-			Kind:        n.Kind().String(),
+			Kind:        n.Kind(),
 			Description: st.u.Description,
 			Fragment:    st.u.Fragment,
-			Active:      string(st.active),
+			Active:      st.active,
 			Sub:         st.sub,
 			Since:       st.since.UTC(),
 			Result:      st.result,
@@ -357,9 +357,9 @@ func (m *Manager) status(args []string) Response {
 			s.MainPID = st.main.pid
 		}
 		if j := m.jobs[n]; j != nil {
-			s.Job = j.kind.String()
+			s.Job = j.kind
 			if j.thenStart {
-				s.Job = "restart"
+				s.Job = JobRestart
 			}
 		}
 		if sock := st.u.Socket; sock != nil {
@@ -402,9 +402,9 @@ func (m *Manager) resetFailed(args []string) Response {
 	for _, n := range names {
 		st := m.states[n]
 		st.starts = nil
-		if st.active == stateFailed {
-			st.result = ""
-			m.setState(st, stateInactive, "dead")
+		if st.active == StateFailed {
+			st.result = ResultNone
+			m.setState(st, StateInactive, SubDead)
 		}
 	}
 	return Response{Done: true}

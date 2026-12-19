@@ -59,18 +59,18 @@ func (e exitStatus) clean(s *unit.ServiceConfig) bool {
 	return e.success(s) || slices.Contains(cleanSignals, e.signal)
 }
 
-func (e exitStatus) result() string {
+func (e exitStatus) result() Result {
 	switch {
 	case e.spawnErr != nil:
-		return "resources"
+		return ResultResources
 	case e.timedOut:
-		return "timeout"
+		return ResultTimeout
 	case e.signal != 0:
-		return "signal"
+		return ResultSignal
 	case e.code != 0:
-		return "exit-code"
+		return ResultExitCode
 	}
-	return "success"
+	return ResultSuccess
 }
 
 func (e exitStatus) in(set unit.ExitSet) bool {

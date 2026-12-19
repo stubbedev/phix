@@ -70,7 +70,7 @@ func (m *Manager) startTimer(st *state) {
 		persisted:     m.readStamp(st),
 		randomization: m.randomization(st),
 	}
-	m.setState(st, stateActive, "waiting")
+	m.setState(st, StateActive, SubWaiting)
 	m.unitActivated(st)
 	m.schedule(st)
 }
@@ -83,7 +83,7 @@ func (m *Manager) stopTimer(st *state) {
 		st.timer = nil
 	}
 	if st.running() {
-		m.setState(st, stateInactive, "dead")
+		m.setState(st, StateInactive, SubDead)
 		m.unitDeactivated(st)
 	}
 }
@@ -112,14 +112,14 @@ func (m *Manager) schedule(st *state) {
 	if !ok {
 		run.next = time.Time{}
 		if t.RemainAfterElapse || len(t.OnUnitActive)+len(t.OnUnitInactive) > 0 {
-			m.setState(st, stateActive, "elapsed")
+			m.setState(st, StateActive, SubElapsed)
 			return
 		}
 		m.stopTimer(st)
 		return
 	}
 	run.next = next
-	m.setState(st, stateActive, "waiting")
+	m.setState(st, StateActive, SubWaiting)
 	delay := min(max(next.Sub(m.now()), 0), maxTimerSleep)
 	run.gen++
 	gen := run.gen

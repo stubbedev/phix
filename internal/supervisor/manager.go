@@ -14,33 +14,8 @@ import (
 	"github.com/stubbedev/phix/internal/unit"
 )
 
-type activeState string
-
-const (
-	stateInactive     activeState = "inactive"
-	stateActivating   activeState = "activating"
-	stateActive       activeState = "active"
-	stateDeactivating activeState = "deactivating"
-	stateFailed       activeState = "failed"
-	stateReloading    activeState = "reloading"
-)
-
-type jobKind int
-
-const (
-	jobStart jobKind = iota + 1
-	jobStop
-)
-
-func (k jobKind) String() string {
-	if k == jobStart {
-		return "start"
-	}
-	return "stop"
-}
-
 type job struct {
-	kind      jobKind
+	kind      Job
 	thenStart bool
 	running   bool
 	waiters   []func(error)
@@ -50,11 +25,11 @@ type state struct {
 	u             *unit.Unit
 	next          *unit.Unit
 	removed       bool
-	active        activeState
-	sub           string
+	active        ActiveState
+	sub           SubState
 	since         time.Time
-	result        string
-	stopResult    string
+	result        Result
+	stopResult    Result
 	main          *process
 	control       *process
 	onControl     func(exitStatus)
@@ -81,13 +56,7 @@ type state struct {
 
 func (st *state) name() unit.Name { return st.u.Name }
 
-func (st *state) running() bool {
-	switch st.active {
-	case stateActive, stateActivating, stateReloading, stateDeactivating:
-		return true
-	}
-	return false
-}
+func (st *state) running() bool { return st.active.running() }
 
 type graph struct {
 	after       map[unit.Name][]unit.Name
@@ -237,7 +206,7 @@ func (m *Manager) reportErr(err error) {
 	fmt.Fprintf(os.Stderr, "phix supervisor: %v\n", err)
 }
 
-func (m *Manager) setState(st *state, active activeState, sub string) {
+func (m *Manager) setState(st *state, active ActiveState, sub SubState) {
 	if st.active != active {
 		st.since = m.now()
 	}
@@ -267,7 +236,7 @@ func (m *Manager) adopt(set *unit.Set) {
 		st, ok := m.states[n]
 		switch {
 		case !ok:
-			m.states[n] = &state{u: u, active: stateInactive, sub: "dead", since: m.now()}
+			m.states[n] = &state{u: u, active: StateInactive, sub: SubDead, since: m.now()}
 		case st.running() && st.u.Digest != u.Digest:
 			st.next, st.removed = u, false
 		default:
@@ -322,7 +291,7 @@ func (m *Manager) loadEnvironment() (unit.Env, error) {
 	return env, nil
 }
 
-func (m *Manager) addJob(n unit.Name, kind jobKind, restart bool, waiter func(error)) {
+func (m *Manager) addJob(n unit.Name, kind Job, restart bool, waiter func(error)) {
 	j := m.jobs[n]
 	if j == nil {
 		j = &job{kind: kind, thenStart: restart}
@@ -331,13 +300,13 @@ func (m *Manager) addJob(n unit.Name, kind jobKind, restart bool, waiter func(er
 		switch {
 		case j.kind == kind:
 			j.thenStart = j.thenStart || restart
-		case j.kind == jobStart && kind == jobStop:
+		case j.kind == JobStart && kind == JobStop:
 			for _, w := range j.waiters {
 				w(fmt.Errorf("%s: the start job was replaced by a stop job", n))
 			}
 			j.waiters = nil
-			j.kind, j.thenStart, j.running = jobStop, restart, false
-		case j.kind == jobStop && kind == jobStart:
+			j.kind, j.thenStart, j.running = JobStop, restart, false
+		case j.kind == JobStop && kind == JobStart:
 			j.thenStart = true
 		}
 	}
@@ -351,15 +320,15 @@ func (m *Manager) finishJob(n unit.Name, err error) {
 	if j == nil {
 		return
 	}
-	if j.kind == jobStop && j.thenStart && err == nil {
-		j.kind, j.thenStart, j.running = jobStart, false, false
+	if j.kind == JobStop && j.thenStart && err == nil {
+		j.kind, j.thenStart, j.running = JobStart, false, false
 		return
 	}
 	delete(m.jobs, n)
 	for _, w := range j.waiters {
 		w(err)
 	}
-	if err != nil && j.kind == jobStart {
+	if err != nil && j.kind == JobStart {
 		m.failDependents(n)
 	}
 	if st := m.states[n]; st != nil && st.removed && !st.running() && m.jobs[n] == nil {
@@ -371,7 +340,7 @@ func (m *Manager) failDependents(failed unit.Name) {
 	for _, n := range sortedNames(m.jobs) {
 		j := m.jobs[n]
 		st := m.states[n]
-		if j == nil || st == nil || j.running || j.kind != jobStart {
+		if j == nil || st == nil || j.running || j.kind != JobStart {
 			continue
 		}
 		if slices.Contains(st.u.Deps.Requires, failed) || slices.Contains(st.u.Deps.BindsTo, failed) {
@@ -381,16 +350,16 @@ func (m *Manager) failDependents(failed unit.Name) {
 }
 
 func (m *Manager) jobReady(n unit.Name, j *job) bool {
-	if j.kind == jobStart {
+	if j.kind == JobStart {
 		for _, v := range m.graph.after[n] {
-			if jv := m.jobs[v]; jv != nil && jv != j && (jv.kind == jobStart || jv.thenStart) {
+			if jv := m.jobs[v]; jv != nil && jv != j && (jv.kind == JobStart || jv.thenStart) {
 				return false
 			}
 		}
 		return true
 	}
 	for _, v := range m.graph.stopFirst[n] {
-		if jv := m.jobs[v]; jv != nil && jv != j && jv.kind == jobStop {
+		if jv := m.jobs[v]; jv != nil && jv != j && jv.kind == JobStop {
 			return false
 		}
 	}
@@ -437,16 +406,16 @@ func joinNames(names []unit.Name) string {
 
 func (m *Manager) runJob(n unit.Name, j *job) {
 	st := m.states[n]
-	if j.kind == jobStop {
+	if j.kind == JobStop {
 		m.beginStop(st)
 		return
 	}
-	if st.active == stateActive || st.active == stateReloading {
+	if st.active == StateActive || st.active == StateReloading {
 		m.finishJob(n, nil)
 		return
 	}
 	for _, q := range st.u.Deps.Requisite {
-		if qs := m.states[q]; qs == nil || qs.active != stateActive {
+		if qs := m.states[q]; qs == nil || qs.active != StateActive {
 			m.finishJob(n, fmt.Errorf("%s: requisite %s is not active", n, q))
 			return
 		}
@@ -476,7 +445,7 @@ func (m *Manager) enqueueStart(root unit.Name, waiter func(error)) {
 		}
 		for _, c := range st.u.Deps.Conflicts {
 			if cs := m.states[c]; cs != nil && (cs.running() || m.jobs[c] != nil) {
-				m.addJob(c, jobStop, false, nil)
+				m.addJob(c, JobStop, false, nil)
 			}
 		}
 		for _, r := range slices.Concat(st.u.Deps.Requires, st.u.Deps.BindsTo) {
@@ -493,7 +462,7 @@ func (m *Manager) enqueueStart(root unit.Name, waiter func(error)) {
 			}
 		}
 		if n != root {
-			m.addJob(n, jobStart, false, nil)
+			m.addJob(n, JobStart, false, nil)
 		}
 		return nil
 	}
@@ -503,7 +472,7 @@ func (m *Manager) enqueueStart(root unit.Name, waiter func(error)) {
 		}
 		return
 	}
-	m.addJob(root, jobStart, false, waiter)
+	m.addJob(root, JobStart, false, waiter)
 }
 
 func (m *Manager) enqueueStop(root unit.Name, restart bool, waiter func(error)) {
@@ -519,10 +488,10 @@ func (m *Manager) enqueueStop(root unit.Name, restart bool, waiter func(error)) 
 			}
 			visited[d] = true
 			queue = append(queue, d)
-			m.addJob(d, jobStop, restart && ds.running(), nil)
+			m.addJob(d, JobStop, restart && ds.running(), nil)
 		}
 	}
-	m.addJob(root, jobStop, restart, waiter)
+	m.addJob(root, JobStop, restart, waiter)
 }
 
 func (m *Manager) arm(st *state, d time.Duration, f func()) {
@@ -559,25 +528,25 @@ func (m *Manager) beginStart(st *state) {
 		st.u, st.next = st.next, nil
 		m.graph = buildGraph(m.unitMap())
 	}
-	st.result, st.stopResult, st.statusText = "", "", ""
+	st.result, st.stopResult, st.statusText = ResultNone, ResultNone, ""
 	if ok, why := unit.CheckConditions(st.u.Conditions, m.env, m.layout.Host); !ok {
 		m.ulog(st, "Skipped: condition %s is not met", why)
-		st.result = "condition"
-		m.setState(st, stateInactive, "dead")
+		st.result = ResultCondition
+		m.setState(st, StateInactive, SubDead)
 		m.finishJob(st.name(), nil)
 		return
 	}
 	if ok, why := unit.CheckConditions(st.u.Asserts, m.env, m.layout.Host); !ok {
 		m.ulog(st, "Failed: assertion %s does not hold", why)
-		st.result = "assert"
-		m.setState(st, stateFailed, "failed")
+		st.result = ResultAssert
+		m.setState(st, StateFailed, SubFailed)
 		m.finishJob(st.name(), fmt.Errorf("%s: assertion %s does not hold", st.name(), why))
 		return
 	}
 	if !m.withinStartLimit(st) {
 		m.ulog(st, "Failed: started more than %d times within %s", st.u.StartLimit.Burst, st.u.StartLimit.Interval)
-		st.result = "start-limit-hit"
-		m.setState(st, stateFailed, "failed")
+		st.result = ResultStartLimitHit
+		m.setState(st, StateFailed, SubFailed)
 		m.finishJob(st.name(), fmt.Errorf("%s: start limit hit", st.name()))
 		return
 	}
@@ -590,14 +559,14 @@ func (m *Manager) beginStart(st *state) {
 	case unit.Socket:
 		if err := m.startSocket(st); err != nil {
 			m.ulog(st, "Failed to listen: %v", err)
-			st.result = "resources"
-			m.setState(st, stateFailed, "failed")
+			st.result = ResultResources
+			m.setState(st, StateFailed, SubFailed)
 			m.finishJob(st.name(), fmt.Errorf("%s: %w", st.name(), err))
 			return
 		}
 		m.finishJob(st.name(), nil)
 	default:
-		m.setState(st, stateActive, "active")
+		m.setState(st, StateActive, SubActive)
 		m.unitActivated(st)
 		m.finishJob(st.name(), nil)
 	}
@@ -635,8 +604,8 @@ func (m *Manager) beginStop(st *state) {
 	if st.restart != nil {
 		st.restart.Stop()
 		st.restart = nil
-		if !st.running() || st.sub == "auto-restart" {
-			m.setState(st, stateInactive, "dead")
+		if !st.running() || st.sub == SubAutoRestart {
+			m.setState(st, StateInactive, SubDead)
 		}
 	}
 	switch st.name().Kind() {
@@ -650,7 +619,7 @@ func (m *Manager) beginStop(st *state) {
 		m.finishJob(st.name(), nil)
 	default:
 		if st.running() {
-			m.setState(st, stateInactive, "dead")
+			m.setState(st, StateInactive, SubDead)
 			m.unitDeactivated(st)
 		}
 		m.finishJob(st.name(), nil)
@@ -693,7 +662,7 @@ func (m *Manager) beginShutdown() {
 	for _, n := range sortedNames(m.states) {
 		st := m.states[n]
 		if st.running() || st.restart != nil {
-			m.addJob(n, jobStop, false, nil)
+			m.addJob(n, JobStop, false, nil)
 		}
 	}
 }

@@ -210,40 +210,34 @@ type TimerConfig struct {
 	Unit              Name
 }
 
-type ListenKind int
+type Network int
 
 const (
-	ListenStream ListenKind = iota + 1
-	ListenDatagram
-	ListenSeqPacket
+	NetworkUnixStream Network = iota + 1
+	NetworkUnixDatagram
+	NetworkUnixSeqPacket
+	NetworkTCP
+	NetworkUDP
 )
 
+var networkNames = [...]string{
+	NetworkUnixStream:    "unix",
+	NetworkUnixDatagram:  "unixgram",
+	NetworkUnixSeqPacket: "unixpacket",
+	NetworkTCP:           "tcp",
+	NetworkUDP:           "udp",
+}
+
+func (n Network) String() string { return networkNames[n] }
+
+func (n Network) Unix() bool { return n <= NetworkUnixSeqPacket }
+
 type Listen struct {
-	Kind    ListenKind
-	Unix    string
+	Network Network
 	Address string
 }
 
-func (l Listen) Network() string {
-	switch {
-	case l.Unix != "" && l.Kind == ListenStream:
-		return "unix"
-	case l.Unix != "" && l.Kind == ListenDatagram:
-		return "unixgram"
-	case l.Unix != "":
-		return "unixpacket"
-	case l.Kind == ListenStream:
-		return "tcp"
-	}
-	return "udp"
-}
-
-func (l Listen) String() string {
-	if l.Unix != "" {
-		return l.Unix
-	}
-	return l.Address
-}
+func (l Listen) String() string { return l.Address }
 
 type SocketConfig struct {
 	Listen        []Listen

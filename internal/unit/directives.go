@@ -401,11 +401,11 @@ func (b *builder) applySocket(key, value string) (bool, error) {
 	var err error
 	switch key {
 	case "ListenStream":
-		err = b.listen(ListenStream, value)
+		err = b.listen(listenStream, value)
 	case "ListenDatagram":
-		err = b.listen(ListenDatagram, value)
+		err = b.listen(listenDatagram, value)
 	case "ListenSequentialPacket":
-		err = b.listen(ListenSeqPacket, value)
+		err = b.listen(listenSeqPacket, value)
 	case "Accept":
 		var accept bool
 		if accept, err = parseBool(value); err == nil && accept {
@@ -436,7 +436,17 @@ func (b *builder) applySocket(key, value string) (bool, error) {
 	return true, err
 }
 
-func (b *builder) listen(kind ListenKind, value string) error {
+type listenFamily struct {
+	unix, inet Network
+}
+
+var (
+	listenStream    = listenFamily{unix: NetworkUnixStream, inet: NetworkTCP}
+	listenDatagram  = listenFamily{unix: NetworkUnixDatagram, inet: NetworkUDP}
+	listenSeqPacket = listenFamily{unix: NetworkUnixSeqPacket}
+)
+
+func (b *builder) listen(family listenFamily, value string) error {
 	s := b.u.Socket
 	if value == "" {
 		s.Listen = nil
@@ -448,11 +458,11 @@ func (b *builder) listen(kind ListenKind, value string) error {
 	}
 	switch {
 	case filepath.IsAbs(addr):
-		s.Listen = append(s.Listen, Listen{Kind: kind, Unix: filepath.Clean(addr)})
+		s.Listen = append(s.Listen, Listen{Network: family.unix, Address: filepath.Clean(addr)})
 		return nil
 	case strings.HasPrefix(addr, "@"):
 		return fmt.Errorf("abstract socket %q is not supported", addr)
-	case kind == ListenSeqPacket:
+	case family.inet == 0:
 		return fmt.Errorf("sequential packet socket %q must be a unix path", addr)
 	}
 	if port, perr := strconv.Atoi(addr); perr == nil {
@@ -463,7 +473,7 @@ func (b *builder) listen(kind ListenKind, value string) error {
 	} else if _, _, serr := net.SplitHostPort(addr); serr != nil {
 		return fmt.Errorf("listen address %q is neither an absolute path, a port nor host:port: %w", addr, serr)
 	}
-	s.Listen = append(s.Listen, Listen{Kind: kind, Address: addr})
+	s.Listen = append(s.Listen, Listen{Network: family.inet, Address: addr})
 	return nil
 }
 

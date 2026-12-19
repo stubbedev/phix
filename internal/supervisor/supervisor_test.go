@@ -40,7 +40,7 @@ func TestMain(m *testing.M) {
 }
 
 func notifyHelper() {
-	conn, err := net.Dial("unixgram", os.Getenv("NOTIFY_SOCKET"))
+	conn, err := net.Dial(unit.NetworkUnixDatagram.String(), os.Getenv("NOTIFY_SOCKET"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(3)
@@ -266,9 +266,9 @@ func (h *harness) waitFor(name, what string, ok func(UnitStatus) bool) UnitStatu
 	}
 }
 
-func (h *harness) waitState(name, active, sub string) UnitStatus {
+func (h *harness) waitState(name string, active ActiveState, sub SubState) UnitStatus {
 	h.t.Helper()
-	return h.waitFor(name, active+"/"+sub, func(s UnitStatus) bool { return s.Active == active && (sub == "" || s.Sub == sub) })
+	return h.waitFor(name, string(active)+"/"+string(sub), func(s UnitStatus) bool { return s.Active == active && s.Sub == sub })
 }
 
 func (h *harness) logs(name string) []string {
@@ -330,11 +330,11 @@ Environment="GREETING=hello world"
 ExecStart=/bin/sh -c 'cat %h/prepared; echo "$GREETING from $XDG_RUNTIME_DIR"; exec sleep 3600'
 `, "default.target")
 	h.start()
-	s := h.waitState("app.service", "active", "running")
+	s := h.waitState("app.service", StateActive, SubRunning)
 	if s.MainPID == 0 || s.Description != "The app" {
 		t.Errorf("app status = %+v", s)
 	}
-	h.waitState("prepare.service", "active", "exited")
+	h.waitState("prepare.service", StateActive, SubExited)
 	deadline := time.Now().Add(5 * time.Second)
 	for !containsLine(h.logs("app"), "hello world from "+h.layout.Host.RuntimeDir) {
 		if time.Now().After(deadline) {
@@ -358,8 +358,8 @@ Restart=on-failure
 RestartSec=50ms
 `, "default.target")
 	h.start()
-	s := h.waitState("flaky.service", "failed", "failed")
-	if s.Result != "start-limit-hit" {
+	s := h.waitState("flaky.service", StateFailed, SubFailed)
+	if s.Result != ResultStartLimitHit {
 		t.Errorf("result = %q, want start-limit-hit", s.Result)
 	}
 	data, err := os.ReadFile(h.file("runs"))
@@ -376,10 +376,10 @@ func TestCleanExitWithoutRestart(t *testing.T) {
 	h.install("once.service", "[Service]\nExecStart=true\nRestart=on-failure\n", "default.target")
 	h.install("broken.service", "[Service]\nExecStart=/bin/sh -c 'exit 7'\n", "default.target")
 	h.start()
-	if s := h.waitState("once.service", "inactive", "dead"); s.Result != "success" {
+	if s := h.waitState("once.service", StateInactive, SubDead); s.Result != ResultSuccess {
 		t.Errorf("once result = %q", s.Result)
 	}
-	if s := h.waitState("broken.service", "failed", "failed"); s.Result != "exit-code" {
+	if s := h.waitState("broken.service", StateFailed, SubFailed); s.Result != ResultExitCode {
 		t.Errorf("broken result = %q", s.Result)
 	}
 }
@@ -392,13 +392,13 @@ ExecStop=/bin/sh -c 'echo $MAINPID > %h/stopped'
 TimeoutStopSec=5s
 `, "default.target")
 	h.start()
-	s := h.waitState("daemon.service", "active", "running")
+	s := h.waitState("daemon.service", StateActive, SubRunning)
 	child := strings.TrimSpace(h.waitFile("child", func(c string) bool { return strings.TrimSpace(c) != "" }))
 	resp := h.control(OpStop, "daemon")
 	if len(resp.Failures) > 0 {
 		t.Fatalf("stop failed: %v", resp.Failures)
 	}
-	h.waitState("daemon.service", "inactive", "dead")
+	h.waitState("daemon.service", StateInactive, SubDead)
 	stopped, err := os.ReadFile(h.file("stopped"))
 	if err != nil || strings.TrimSpace(string(stopped)) != strconv.Itoa(s.MainPID) {
 		t.Errorf("ExecStop saw MAINPID %q (%v), want %d", stopped, err, s.MainPID)
@@ -419,10 +419,10 @@ ExecStart=/bin/sh -c 'trap "" TERM; echo ok > %h/trapped; while :; do sleep 0.05
 TimeoutStopSec=300ms
 `, "default.target")
 	h.start()
-	h.waitState("stubborn.service", "active", "running")
+	h.waitState("stubborn.service", StateActive, SubRunning)
 	h.waitFile("trapped", func(c string) bool { return c != "" })
 	h.control(OpStop, "stubborn.service")
-	if s := h.waitState("stubborn.service", "failed", "failed"); s.Result != "timeout" {
+	if s := h.waitState("stubborn.service", StateFailed, SubFailed); s.Result != ResultTimeout {
 		t.Errorf("result = %q, want timeout", s.Result)
 	}
 }
@@ -440,7 +440,7 @@ ExecStart=%s
 ExecStartPost=/bin/sh -c 'touch %%h/post'
 `, helperEnv, self), "default.target")
 	h.start()
-	s := h.waitState("notifier.service", "active", "running")
+	s := h.waitState("notifier.service", StateActive, SubRunning)
 	if s.StatusText != "warming up" {
 		t.Errorf("status text = %q", s.StatusText)
 	}
@@ -453,7 +453,7 @@ func TestNotifyFailsWhenMainExitsBeforeReady(t *testing.T) {
 	h := newHarness(t)
 	h.install("liar.service", "[Service]\nType=notify\nExecStart=/bin/sh -c 'exit 0'\n", "default.target")
 	h.start()
-	h.waitState("liar.service", "failed", "failed")
+	h.waitState("liar.service", StateFailed, SubFailed)
 }
 
 func TestTimerTriggersService(t *testing.T) {
@@ -463,7 +463,7 @@ func TestTimerTriggersService(t *testing.T) {
 	h.start()
 	h.waitFile("ticks", func(c string) bool { return strings.Count(c, "tick") >= 3 })
 	s := h.status("tick.timer")
-	if s.Active != "active" || s.Triggers != "tick.service" || s.LastTrigger.IsZero() {
+	if s.Active != StateActive || s.Triggers != "tick.service" || s.LastTrigger.IsZero() {
 		t.Errorf("timer status = %+v", s)
 	}
 }
@@ -495,7 +495,7 @@ func TestSyncRestartsChangedStopsRemovedStartsNew(t *testing.T) {
 	h.install("old.service", "[Unit]\nX-SwitchMethod=keep-old\n[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.start()
 	for _, n := range []string{"keep", "change", "gone", "old"} {
-		h.waitState(n+".service", "active", "running")
+		h.waitState(n+".service", StateActive, SubRunning)
 	}
 	keepPID := h.status("keep.service").MainPID
 	changePID := h.status("change.service").MainPID
@@ -515,7 +515,7 @@ func TestSyncRestartsChangedStopsRemovedStartsNew(t *testing.T) {
 	if !slices.Equal(resp.Changes, want) || len(resp.Failures) > 0 {
 		t.Fatalf("sync = %+v, want changes %+v", resp, want)
 	}
-	if s := h.status("change.service"); s.Active != "active" || s.MainPID == changePID {
+	if s := h.status("change.service"); s.Active != StateActive || s.MainPID == changePID {
 		t.Errorf("change.service = %+v, want restarted", s)
 	}
 	if s := h.status("keep.service"); s.MainPID != keepPID {
@@ -527,7 +527,7 @@ func TestSyncRestartsChangedStopsRemovedStartsNew(t *testing.T) {
 	if _, err := h.client.Call(context.Background(), Request{Op: OpStatus, Units: []string{"gone.service"}}); err == nil {
 		t.Error("gone.service is still known after it was removed")
 	}
-	h.waitState("new.service", "active", "running")
+	h.waitState("new.service", StateActive, SubRunning)
 }
 
 func TestPartOfPropagatesRestart(t *testing.T) {
@@ -535,15 +535,15 @@ func TestPartOfPropagatesRestart(t *testing.T) {
 	h.install("parent.service", "[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.install("child.service", "[Unit]\nPartOf=parent.service\nAfter=parent.service\n[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.start()
-	h.waitState("child.service", "active", "running")
+	h.waitState("child.service", StateActive, SubRunning)
 	before := h.status("child.service").MainPID
 	h.control(OpRestart, "parent")
-	h.waitState("child.service", "active", "running")
+	h.waitState("child.service", StateActive, SubRunning)
 	if after := h.status("child.service").MainPID; after == before {
 		t.Error("restarting parent.service did not restart its PartOf child")
 	}
 	h.control(OpStop, "parent")
-	h.waitState("child.service", "inactive", "dead")
+	h.waitState("child.service", StateInactive, SubDead)
 }
 
 func TestProcessAttributesThroughTheHelper(t *testing.T) {
@@ -554,7 +554,7 @@ func TestProcessAttributesThroughTheHelper(t *testing.T) {
 	}
 	h.install("nice.service", fmt.Sprintf("[Service]\nType=oneshot\nNice=7\nUMask=0077\nEnvironment=%s=attributes ATTRIBUTES_OUT=%%h/attributes\nExecStart=%s\n", helperEnv, self), "default.target")
 	h.start()
-	h.waitState("nice.service", "inactive", "dead")
+	h.waitState("nice.service", StateInactive, SubDead)
 	if got := h.waitFile("attributes", func(c string) bool { return c != "" }); got != "7 0077" {
 		t.Errorf("nice and umask = %q, want \"7 0077\"", got)
 	}
@@ -565,8 +565,8 @@ func TestConditionSkipsWithoutFailingDependents(t *testing.T) {
 	h.install("cond.service", "[Unit]\nConditionPathExists=/nonexistent/phix\n[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.install("after.service", "[Unit]\nRequires=cond.service\nAfter=cond.service\n[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.start()
-	h.waitState("after.service", "active", "running")
-	if s := h.status("cond.service"); s.Active != "inactive" || s.Result != "condition" {
+	h.waitState("after.service", StateActive, SubRunning)
+	if s := h.status("cond.service"); s.Active != StateInactive || s.Result != ResultCondition {
 		t.Errorf("cond.service = %+v, want skipped by its condition", s)
 	}
 }
@@ -576,12 +576,12 @@ func TestRequiresFailurePropagates(t *testing.T) {
 	h.install("base.service", "[Service]\nType=oneshot\nExecStart=false\n", "default.target")
 	h.install("top.service", "[Unit]\nRequires=base.service\nAfter=base.service\n[Service]\nExecStart=sleep 3600\n", "default.target")
 	h.start()
-	h.waitState("base.service", "failed", "failed")
+	h.waitState("base.service", StateFailed, SubFailed)
 	resp := h.control(OpStart, "top.service")
 	if len(resp.Failures) != 1 || !strings.Contains(resp.Failures[0], "base.service") {
 		t.Errorf("starting top.service = %+v, want a dependency failure", resp)
 	}
-	if s := h.status("top.service"); s.Active == "active" {
+	if s := h.status("top.service"); s.Active == StateActive {
 		t.Errorf("top.service started despite its failed requirement")
 	}
 }
@@ -590,7 +590,7 @@ func TestShutdownStopsEverything(t *testing.T) {
 	h := newHarness(t)
 	h.install("a.service", "[Service]\nExecStart=sleep 3600\nExecStopPost=/bin/sh -c 'touch %h/stopped'\n", "default.target")
 	h.start()
-	h.waitState("a.service", "active", "running")
+	h.waitState("a.service", StateActive, SubRunning)
 	if _, err := h.client.Call(context.Background(), Request{Op: OpShutdown}); err != nil {
 		t.Fatal(err)
 	}
@@ -737,7 +737,7 @@ func TestFollowStreamsNewLines(t *testing.T) {
 	h := newHarness(t)
 	h.install("chatty.service", "[Service]\nExecStart=/bin/sh -c 'i=0; while :; do i=$((i+1)); echo line $i; sleep 0.05; done'\n", "default.target")
 	h.start()
-	h.waitState("chatty.service", "active", "running")
+	h.waitState("chatty.service", StateActive, SubRunning)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var got []string
@@ -768,11 +768,11 @@ func TestSocketActivation(t *testing.T) {
 	h.install("echo.socket", "[Socket]\nListenStream=%t/echo/echo.sock\nSocketMode=0600\nFileDescriptorName=greeter\nBacklog=16\n", "sockets.target")
 	h.install("echo.service", fmt.Sprintf("[Service]\nEnvironment=%s=socket\nExecStart=%s\n", helperEnv, self))
 	h.start()
-	s := h.waitState("echo.socket", "active", "listening")
+	s := h.waitState("echo.socket", StateActive, SubListening)
 	if s.Triggers != "echo.service" || !slices.Equal(s.Listen, []string{sock}) || !slices.Equal(s.Ignored, []string{"Socket.Backlog"}) {
 		t.Errorf("socket status = %+v", s)
 	}
-	if svc := h.status("echo.service"); svc.Active != "inactive" {
+	if svc := h.status("echo.service"); svc.Active != StateInactive {
 		t.Fatalf("echo.service started before any connection: %+v", svc)
 	}
 	info, err := os.Stat(sock)
@@ -780,7 +780,7 @@ func TestSocketActivation(t *testing.T) {
 		t.Fatalf("socket file %s: %v, mode %v", sock, err, info)
 	}
 	read := func() string {
-		conn, err := net.Dial("unix", sock)
+		conn, err := net.Dial(unit.NetworkUnixStream.String(), sock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -798,12 +798,12 @@ func TestSocketActivation(t *testing.T) {
 	if got := read(); got != "hello greeter\n" {
 		t.Errorf("first connection got %q", got)
 	}
-	h.waitState("echo.service", "active", "running")
+	h.waitState("echo.service", StateActive, SubRunning)
 	if got := read(); got != "hello greeter\n" {
 		t.Errorf("second connection got %q", got)
 	}
 	h.control(OpStop, "echo.service")
-	h.waitState("echo.socket", "active", "listening")
+	h.waitState("echo.socket", StateActive, SubListening)
 	if got := read(); got != "hello greeter\n" {
 		t.Errorf("connection after the service stopped got %q", got)
 	}
@@ -818,13 +818,13 @@ func TestSocketFailsWhenItsServiceCannotStart(t *testing.T) {
 	h.install("dead.socket", "[Socket]\nListenStream=%t/dead.sock\n", "sockets.target")
 	h.install("dead.service", "[Service]\nExecStart=/nonexistent/phix-binary\n")
 	h.start()
-	h.waitState("dead.socket", "active", "listening")
-	conn, err := net.Dial("unix", filepath.Join(h.layout.Host.RuntimeDir, "dead.sock"))
+	h.waitState("dead.socket", StateActive, SubListening)
+	conn, err := net.Dial(unit.NetworkUnixStream.String(), filepath.Join(h.layout.Host.RuntimeDir, "dead.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	h.waitState("dead.socket", "failed", "failed")
+	h.waitState("dead.socket", StateFailed, SubFailed)
 }
 
 func TestNamedExitStatusAndExecPath(t *testing.T) {
@@ -851,5 +851,5 @@ func TestNamedExitStatusAndExecPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.stop)
-	h.waitState("tmpfiles.service", "active", "exited")
+	h.waitState("tmpfiles.service", StateActive, SubExited)
 }

@@ -105,7 +105,7 @@ func (a *App) systemctl(ctx context.Context, p systemctlArgs) error {
 		}
 		var active []string
 		for _, s := range statuses {
-			if s.Active == "active" || p.verb == "reload-or-restart" {
+			if s.Active == supervisor.StateActive || p.verb == "reload-or-restart" {
 				active = append(active, s.Name)
 			}
 		}
@@ -153,15 +153,15 @@ func (a *App) systemctlIs(ctx context.Context, client supervisor.Client, p syste
 	all := true
 	for _, u := range p.units {
 		statuses, err := a.unitStatuses(ctx, client, []string{u})
-		answer, ok := "inactive", false
+		answer, ok := string(supervisor.StateInactive), false
 		switch {
 		case err != nil && p.verb == "is-enabled":
 			answer = "not-found"
 		case err != nil:
 		case p.verb == "is-active":
-			answer, ok = statuses[0].Active, statuses[0].Active == "active" || statuses[0].Active == "reloading"
+			answer, ok = string(statuses[0].Active), statuses[0].Active.Up()
 		case p.verb == "is-failed":
-			answer, ok = statuses[0].Active, statuses[0].Active == "failed"
+			answer, ok = string(statuses[0].Active), statuses[0].Active == supervisor.StateFailed
 		default:
 			answer, ok = "static", true
 			if statuses[0].Wanted {
@@ -181,26 +181,19 @@ func (a *App) systemctlIs(ctx context.Context, client supervisor.Client, p syste
 
 func (a *App) systemRunning(ctx context.Context, client supervisor.Client, quiet bool) error {
 	statuses, err := a.unitStatuses(ctx, client, nil)
-	state := "running"
+	var state supervisor.SystemState
 	switch {
 	case errors.Is(err, supervisor.ErrNotRunning):
-		state = "offline"
+		state = supervisor.SystemOffline
 	case err != nil:
 		return err
 	default:
-		for _, s := range statuses {
-			if s.Job != "" && state == "running" {
-				state = "starting"
-			}
-			if s.Active == "failed" || s.LoadError != "" {
-				state = "degraded"
-			}
-		}
+		state = supervisor.SystemStateOf(statuses)
 	}
 	if !quiet {
 		fmt.Fprintln(a.console.Stdout, state)
 	}
-	if state != "running" {
+	if state != supervisor.SystemRunning {
 		return &silentExit{code: 1}
 	}
 	return nil

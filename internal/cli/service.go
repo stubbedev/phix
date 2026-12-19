@@ -179,11 +179,11 @@ func (a *App) serviceStatus(ctx context.Context, units []string, asJSON bool) er
 
 func stateAttr(s supervisor.UnitStatus) ui.Attr {
 	switch {
-	case s.LoadError != "" || s.Active == "failed":
+	case s.LoadError != "" || s.Active == supervisor.StateFailed:
 		return ui.Red
-	case s.Active == "active":
+	case s.Active == supervisor.StateActive:
 		return ui.Green
-	case s.Active == "inactive":
+	case s.Active == supervisor.StateInactive:
 		return ui.Faint
 	}
 	return ui.Yellow
@@ -193,10 +193,10 @@ func stateText(s supervisor.UnitStatus) string {
 	switch {
 	case s.LoadError != "":
 		return "not loaded"
-	case s.Job != "":
-		return s.Active + " (" + s.Sub + ", " + s.Job + " job)"
+	case s.Job != supervisor.JobNone:
+		return string(s.Active) + " (" + string(s.Sub) + ", " + string(s.Job) + " job)"
 	}
-	return s.Active + " (" + s.Sub + ")"
+	return string(s.Active) + " (" + string(s.Sub) + ")"
 }
 
 func writeStatusTable(w io.Writer, st ui.Style, statuses []supervisor.UnitStatus, now time.Time) error {
@@ -230,8 +230,8 @@ func unitDetail(st ui.Style, s supervisor.UnitStatus, now time.Time) string {
 			detail += ", " + s.StatusText
 		}
 		return detail
-	case s.Active == "failed":
-		return st.Paint("result: "+s.Result, ui.Red)
+	case s.Active == supervisor.StateFailed:
+		return st.Paint("result: "+string(s.Result), ui.Red)
 	}
 	return s.Description
 }
@@ -266,8 +266,8 @@ func writeUnitDetail(p ui.Printer, s supervisor.UnitStatus, logs []string, now t
 		active += " since " + s.Since.Format(time.RFC3339) + "; " + ui.Duration(now.Sub(s.Since)) + " ago"
 	}
 	field("Active", active)
-	if s.Result != "" && s.Result != "success" {
-		field("Result", s.Result)
+	if s.Result != supervisor.ResultNone && s.Result != supervisor.ResultSuccess {
+		field("Result", string(s.Result))
 	}
 	if s.MainPID != 0 {
 		field("Main PID", strconv.Itoa(s.MainPID))
@@ -487,7 +487,7 @@ func (a *App) bootSupervisor(ctx context.Context, layout supervisor.Layout, prog
 	}
 	var changes []supervisor.Change
 	for _, s := range resp.Status {
-		if s.Wanted && s.Kind != unit.Target.String() {
+		if s.Wanted && s.Kind != unit.Target {
 			changes = append(changes, supervisor.Change{Action: supervisor.ActionStart, Unit: s.Name})
 		}
 	}

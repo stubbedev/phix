@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	roleMain          = "main"
 	goneProbeInterval = 100 * time.Millisecond
 	finalKillWait     = 5 * time.Second
 )
@@ -102,7 +103,7 @@ func (m *Manager) startService(st *state) {
 		st.notify = n
 		st.env["NOTIFY_SOCKET"] = n.path
 	}
-	m.setState(st, stateActivating, "condition")
+	m.setState(st, StateActivating, SubCondition)
 	m.arm(st, s.TimeoutStart, func() {
 		m.ulog(st, "Start operation timed out after %s", s.TimeoutStart)
 		m.failActivation(st, exitStatus{timedOut: true}, fmt.Errorf("%s: start timed out after %s", st.name(), s.TimeoutStart))
@@ -112,9 +113,9 @@ func (m *Manager) startService(st *state) {
 		case failed && es.spawnErr == nil && es.signal == 0 && es.code >= 1 && es.code <= 254:
 			m.disarm(st)
 			m.ulog(st, "Skipped: ExecCondition %s", es)
-			st.result = "condition"
+			st.result = ResultCondition
 			m.teardown(st, false, func() {
-				m.finalize(st, "condition")
+				m.finalize(st, ResultCondition)
 				m.finishJob(st.name(), nil)
 			})
 		case failed:
@@ -126,7 +127,7 @@ func (m *Manager) startService(st *state) {
 }
 
 func (m *Manager) startPre(st *state) {
-	m.setState(st, stateActivating, "start-pre")
+	m.setState(st, StateActivating, SubStartPre)
 	m.runSeq(st, st.u.Service.ExecStartPre, "ExecStartPre", func(es exitStatus, failed bool) {
 		if failed {
 			m.failActivation(st, es, fmt.Errorf("%s: ExecStartPre %s", st.name(), es))
@@ -138,12 +139,12 @@ func (m *Manager) startPre(st *state) {
 
 func (m *Manager) startMain(st *state) {
 	s := st.u.Service
-	m.setState(st, stateActivating, "start")
+	m.setState(st, StateActivating, SubStart)
 	if s.Type == unit.Oneshot {
 		m.runOneshot(st, s.ExecStart)
 		return
 	}
-	p, err := m.spawn(st, "main", s.ExecStart[0])
+	p, err := m.spawn(st, roleMain, s.ExecStart[0])
 	if err != nil {
 		m.failActivation(st, exitStatus{spawnErr: err}, fmt.Errorf("%s: %w", st.name(), err))
 		return
@@ -161,7 +162,7 @@ func (m *Manager) runOneshot(st *state, cmds []unit.Command) {
 		return
 	}
 	c := cmds[0]
-	p, err := m.spawn(st, "main", c)
+	p, err := m.spawn(st, roleMain, c)
 	if err != nil {
 		if c.IgnoreFailure {
 			m.runOneshot(st, cmds[1:])
@@ -181,7 +182,7 @@ func (m *Manager) runOneshot(st *state, cmds []unit.Command) {
 }
 
 func (m *Manager) startPost(st *state) {
-	m.setState(st, stateActivating, "start-post")
+	m.setState(st, StateActivating, SubStartPost)
 	m.runSeq(st, st.u.Service.ExecStartPost, "ExecStartPost", func(es exitStatus, failed bool) {
 		if failed {
 			m.failActivation(st, es, fmt.Errorf("%s: ExecStartPost %s", st.name(), es))
@@ -198,16 +199,12 @@ func (m *Manager) becomeActive(st *state) {
 		m.ulog(st, "Finished")
 		st.activeEnter = m.now()
 		m.teardown(st, false, func() {
-			m.finalize(st, "success")
+			m.finalize(st, ResultSuccess)
 			m.finishJob(st.name(), nil)
 		})
 		return
 	}
-	sub := "running"
-	if st.main == nil {
-		sub = "exited"
-	}
-	m.setState(st, stateActive, sub)
+	m.setState(st, StateActive, st.runningSub())
 	m.ulog(st, "Started")
 	m.unitActivated(st)
 	m.finishJob(st.name(), nil)
@@ -223,8 +220,8 @@ func (m *Manager) failActivation(st *state, es exitStatus, err error) {
 	st.onControl, st.onMain = nil, nil
 	m.ulog(st, "Failed to start: %v", err)
 	result := es.result()
-	if result == "success" {
-		result = "exit-code"
+	if result == ResultSuccess {
+		result = ResultExitCode
 	}
 	restart := !m.shuttingDown && shouldRestart(s, es)
 	m.teardown(st, false, func() {
@@ -240,13 +237,13 @@ func (m *Manager) failActivation(st *state, es exitStatus, err error) {
 func (m *Manager) serviceEnded(st *state, es exitStatus) {
 	s := st.u.Service
 	m.ulog(st, "Main process %s", es)
-	result := "success"
+	result := ResultSuccess
 	if !es.success(s) {
 		result = es.result()
 	}
 	restart := !m.shuttingDown && shouldRestart(s, es)
 	m.teardown(st, true, func() {
-		if st.stopResult != "" && result == "success" {
+		if st.stopResult != ResultNone && result == ResultSuccess {
 			result = st.stopResult
 		}
 		if restart {
@@ -257,15 +254,15 @@ func (m *Manager) serviceEnded(st *state, es exitStatus) {
 	})
 }
 
-func (m *Manager) scheduleRestart(st *state, result string) {
+func (m *Manager) scheduleRestart(st *state, result Result) {
 	s := st.u.Service
 	st.result = result
 	m.closeNotifier(st)
-	m.setState(st, stateActivating, "auto-restart")
+	m.setState(st, StateActivating, SubAutoRestart)
 	m.ulog(st, "Scheduled restart in %s (result: %s)", s.RestartDelay, result)
 	st.restart = time.AfterFunc(s.RestartDelay, func() {
 		m.post(func() {
-			if st.restart == nil || st.sub != "auto-restart" {
+			if st.restart == nil || st.sub != SubAutoRestart {
 				return
 			}
 			st.restart = nil
@@ -278,14 +275,14 @@ func (m *Manager) scheduleRestart(st *state, result string) {
 	})
 }
 
-func (m *Manager) finalize(st *state, result string) {
+func (m *Manager) finalize(st *state, result Result) {
 	m.closeNotifier(st)
 	st.result = result
 	st.statusText = ""
-	if result == "success" || result == "condition" {
-		m.setState(st, stateInactive, "dead")
+	if result == ResultSuccess || result == ResultCondition {
+		m.setState(st, StateInactive, SubDead)
 	} else {
-		m.setState(st, stateFailed, "failed")
+		m.setState(st, StateFailed, SubFailed)
 		m.ulog(st, "Failed with result %s", result)
 	}
 	m.unitDeactivated(st)
@@ -293,7 +290,7 @@ func (m *Manager) finalize(st *state, result string) {
 		return
 	}
 	hooks := st.u.OnSuccess
-	if st.active == stateFailed {
+	if st.active == StateFailed {
 		hooks = st.u.OnFailure
 	}
 	for _, h := range hooks {
@@ -308,19 +305,19 @@ func (m *Manager) finalize(st *state, result string) {
 func (m *Manager) stopService(st *state) {
 	m.disarm(st)
 	st.onControl, st.onMain = nil, nil
-	wasActive := st.active == stateActive || st.active == stateReloading
+	wasActive := st.active == StateActive || st.active == StateReloading
 	if st.main == nil && st.control == nil && !wasActive {
-		if st.active == stateActivating || st.active == stateDeactivating {
-			m.setState(st, stateInactive, "dead")
+		if st.active == StateActivating || st.active == StateDeactivating {
+			m.setState(st, StateInactive, SubDead)
 		}
 		m.finishJob(st.name(), nil)
 		return
 	}
-	st.stopResult = ""
+	st.stopResult = ResultNone
 	m.teardown(st, wasActive, func() {
 		result := st.stopResult
-		if result == "" {
-			result = "success"
+		if result == ResultNone {
+			result = ResultSuccess
 		}
 		m.ulog(st, "Stopped")
 		m.finalize(st, result)
@@ -330,18 +327,18 @@ func (m *Manager) stopService(st *state) {
 
 func (m *Manager) teardown(st *state, runStop bool, then func()) {
 	s := st.u.Service
-	m.setState(st, stateDeactivating, "stop")
+	m.setState(st, StateDeactivating, SubStop)
 	st.onMain = nil
 	afterStop := func() {
 		m.killPhase(st, func() {
-			m.setState(st, stateDeactivating, "stop-post")
+			m.setState(st, StateDeactivating, SubStopPost)
 			m.arm(st, s.TimeoutStop, func() {
-				st.stopResult = "timeout"
+				st.stopResult = ResultTimeout
 				m.killControl(st)
 			})
 			m.runSeq(st, s.ExecStopPost, "ExecStopPost", func(es exitStatus, failed bool) {
 				m.disarm(st)
-				if failed && st.stopResult == "" {
+				if failed && st.stopResult == ResultNone {
 					st.stopResult = es.result()
 				}
 				then()
@@ -354,12 +351,12 @@ func (m *Manager) teardown(st *state, runStop bool, then func()) {
 	}
 	m.arm(st, s.TimeoutStop, func() {
 		m.ulog(st, "ExecStop timed out after %s", s.TimeoutStop)
-		st.stopResult = "timeout"
+		st.stopResult = ResultTimeout
 		m.killControl(st)
 	})
 	m.runSeq(st, s.ExecStop, "ExecStop", func(es exitStatus, failed bool) {
 		m.disarm(st)
-		if failed && st.stopResult == "" {
+		if failed && st.stopResult == ResultNone {
 			st.stopResult = es.result()
 		}
 		afterStop()
@@ -379,7 +376,7 @@ func (m *Manager) killPhase(st *state, then func()) {
 		m.fireGone(st)
 		return
 	}
-	m.setState(st, stateDeactivating, "stop-sigterm")
+	m.setState(st, StateDeactivating, SubStopSigterm)
 	m.sendKill(st, s.KillSignal, false)
 	m.arm(st, s.TimeoutStop, func() {
 		if !s.SendSIGKILL {
@@ -388,10 +385,10 @@ func (m *Manager) killPhase(st *state, then func()) {
 			return
 		}
 		m.ulog(st, "Stop timed out after %s, killing", s.TimeoutStop)
-		if st.stopResult == "" {
-			st.stopResult = "timeout"
+		if st.stopResult == ResultNone {
+			st.stopResult = ResultTimeout
 		}
-		m.setState(st, stateDeactivating, "stop-sigkill")
+		m.setState(st, StateDeactivating, SubStopSigkill)
 		m.sendKill(st, syscall.SIGKILL, true)
 		m.arm(st, finalKillWait, func() {
 			m.ulog(st, "Processes survived SIGKILL for %s, giving up on them", finalKillWait)
@@ -536,14 +533,14 @@ func (m *Manager) mainExited(st *state, es exitStatus) {
 		return
 	}
 	switch st.active {
-	case stateActivating:
-		if st.sub == "start" && st.u.Service.Type.Notifies() {
+	case StateActivating:
+		if st.sub == SubStart && st.u.Service.Type.Notifies() {
 			m.failActivation(st, es, fmt.Errorf("%s: main process %s before signalling readiness", st.name(), es))
 			return
 		}
 		saved := es
 		st.mainExit = &saved
-	case stateActive, stateReloading:
+	case StateActive, StateReloading:
 		if st.reloadWaiter != nil {
 			st.reloadWaiter(fmt.Errorf("%s: main process %s during reload", st.name(), es))
 			st.reloadWaiter = nil
@@ -557,12 +554,12 @@ func (m *Manager) mainExited(st *state, es exitStatus) {
 func (m *Manager) spawn(st *state, role string, c unit.Command) (*process, error) {
 	s := st.u.Service
 	env := st.env
-	if st.main != nil && role != "main" {
+	if st.main != nil && role != roleMain {
 		env = env.Clone()
 		env["MAINPID"] = strconv.Itoa(st.main.pid)
 	}
 	var sockets []*os.File
-	if role == "main" {
+	if role == roleMain {
 		files, names := m.socketFiles(st)
 		if len(files) > 0 {
 			sockets, env = files, listenEnv(env, names)
@@ -689,20 +686,20 @@ func (m *Manager) outputs(st *state) (*os.File, *os.File, func(), error) {
 
 func (m *Manager) reload(st *state, waiter func(error)) {
 	s := st.u.Service
-	if s == nil || (st.active != stateActive) {
+	if s == nil || (st.active != StateActive) {
 		waiter(fmt.Errorf("%s: cannot reload, the unit is %s", st.name(), st.active))
 		return
 	}
 	switch {
 	case len(s.ExecReload) > 0:
-		m.setState(st, stateReloading, "reload")
+		m.setState(st, StateReloading, SubReload)
 		m.arm(st, s.TimeoutStart, func() {
 			m.killControl(st)
 		})
 		m.runSeq(st, s.ExecReload, "ExecReload", func(es exitStatus, failed bool) {
 			m.disarm(st)
-			if st.active == stateReloading {
-				m.setState(st, stateActive, st.sub0())
+			if st.active == StateReloading {
+				m.setState(st, StateActive, st.runningSub())
 			}
 			if failed {
 				waiter(fmt.Errorf("%s: ExecReload %s", st.name(), es))
@@ -712,7 +709,7 @@ func (m *Manager) reload(st *state, waiter func(error)) {
 			waiter(nil)
 		})
 	case s.Type == unit.NotifyReload && st.main != nil:
-		m.setState(st, stateReloading, "reload-signal")
+		m.setState(st, StateReloading, SubReloadSignal)
 		st.reloadWaiter = waiter
 		m.signal(st, st.main.pid, s.ReloadSignal, false)
 		m.arm(st, s.TimeoutStart, func() {
@@ -720,16 +717,16 @@ func (m *Manager) reload(st *state, waiter func(error)) {
 				st.reloadWaiter(fmt.Errorf("%s: reload timed out after %s", st.name(), s.TimeoutStart))
 				st.reloadWaiter = nil
 			}
-			m.setState(st, stateActive, "running")
+			m.setState(st, StateActive, SubRunning)
 		})
 	default:
 		waiter(fmt.Errorf("%s does not support reload: it has no ExecReload= and is not Type=notify-reload", st.name()))
 	}
 }
 
-func (st *state) sub0() string {
+func (st *state) runningSub() SubState {
 	if st.main != nil {
-		return "running"
+		return SubRunning
 	}
-	return "exited"
+	return SubExited
 }

@@ -27,66 +27,68 @@ type socketWatch struct {
 }
 
 func listenOne(spec unit.Listen, s *unit.SocketConfig) (listener, error) {
-	if spec.Unix != "" {
-		if err := os.MkdirAll(filepath.Dir(spec.Unix), s.DirectoryMode); err != nil {
-			return listener{}, fmt.Errorf("creating the directory of %s: %w", spec.Unix, err)
+	unixPath := spec.Network.Unix()
+	if unixPath {
+		if err := os.MkdirAll(filepath.Dir(spec.Address), s.DirectoryMode); err != nil {
+			return listener{}, fmt.Errorf("creating the directory of %s: %w", spec.Address, err)
 		}
-		if info, err := os.Lstat(spec.Unix); err == nil && info.Mode()&fs.ModeSocket != 0 {
-			if err := os.Remove(spec.Unix); err != nil {
-				return listener{}, fmt.Errorf("removing the stale socket %s: %w", spec.Unix, err)
+		if info, err := os.Lstat(spec.Address); err == nil && info.Mode()&fs.ModeSocket != 0 {
+			if err := os.Remove(spec.Address); err != nil {
+				return listener{}, fmt.Errorf("removing the stale socket %s: %w", spec.Address, err)
 			}
 		}
 	}
-	var (
-		closer io.Closer
-		file   *os.File
-		err    error
-	)
-	switch spec.Network() {
-	case "unix", "unixpacket":
-		var l *net.UnixListener
-		if l, err = net.ListenUnix(spec.Network(), &net.UnixAddr{Name: spec.Unix, Net: spec.Network()}); err == nil {
-			l.SetUnlinkOnClose(false)
-			closer = l
-			file, err = l.File()
-		}
-	case "unixgram":
-		var c *net.UnixConn
-		if c, err = net.ListenUnixgram("unixgram", &net.UnixAddr{Name: spec.Unix, Net: "unixgram"}); err == nil {
-			closer = c
-			file, err = c.File()
-		}
-	case "tcp":
-		var addr *net.TCPAddr
-		var l *net.TCPListener
-		if addr, err = net.ResolveTCPAddr("tcp", spec.Address); err == nil {
-			if l, err = net.ListenTCP("tcp", addr); err == nil {
-				closer = l
-				file, err = l.File()
-			}
-		}
-	default:
-		var addr *net.UDPAddr
-		var c *net.UDPConn
-		if addr, err = net.ResolveUDPAddr("udp", spec.Address); err == nil {
-			if c, err = net.ListenUDP("udp", addr); err == nil {
-				closer = c
-				file, err = c.File()
-			}
-		}
-	}
+	closer, file, err := bind(spec)
 	if err != nil {
-		if closer != nil {
-			err = errors.Join(err, closer.Close())
-		}
 		return listener{}, fmt.Errorf("listening on %s: %w", spec, err)
 	}
-	if spec.Unix != "" {
-		if err := os.Chmod(spec.Unix, s.SocketMode); err != nil {
-			return listener{}, errors.Join(fmt.Errorf("setting the mode of %s: %w", spec.Unix, err), file.Close(), closer.Close())
+	if unixPath {
+		if err := os.Chmod(spec.Address, s.SocketMode); err != nil {
+			return listener{}, errors.Join(fmt.Errorf("setting the mode of %s: %w", spec.Address, err), file.Close(), closer.Close())
 		}
 	}
 	return listener{spec: spec, closer: closer, file: file}, nil
+}
+
+type fileSocket interface {
+	io.Closer
+	File() (*os.File, error)
+}
+
+func bind(spec unit.Listen) (io.Closer, *os.File, error) {
+	network := spec.Network.String()
+	var (
+		sock fileSocket
+		err  error
+	)
+	switch spec.Network {
+	case unit.NetworkUnixStream, unit.NetworkUnixSeqPacket:
+		var l *net.UnixListener
+		if l, err = net.ListenUnix(network, &net.UnixAddr{Name: spec.Address, Net: network}); err == nil {
+			l.SetUnlinkOnClose(false)
+			sock = l
+		}
+	case unit.NetworkUnixDatagram:
+		sock, err = net.ListenUnixgram(network, &net.UnixAddr{Name: spec.Address, Net: network})
+	case unit.NetworkTCP:
+		var addr *net.TCPAddr
+		if addr, err = net.ResolveTCPAddr(network, spec.Address); err == nil {
+			sock, err = net.ListenTCP(network, addr)
+		}
+	case unit.NetworkUDP:
+		var addr *net.UDPAddr
+		if addr, err = net.ResolveUDPAddr(network, spec.Address); err == nil {
+			sock, err = net.ListenUDP(network, addr)
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := sock.File()
+	if err != nil {
+		return nil, nil, errors.Join(err, sock.Close())
+	}
+	return sock, file, nil
 }
 
 func (m *Manager) startSocket(st *state) error {
@@ -99,7 +101,7 @@ func (m *Manager) startSocket(st *state) error {
 		}
 		st.listeners = append(st.listeners, l)
 	}
-	m.setState(st, stateActive, "listening")
+	m.setState(st, StateActive, SubListening)
 	m.ulog(st, "Listening on %s", listenSummary(st))
 	m.unitActivated(st)
 	if svc := m.states[s.Service]; svc == nil || !svc.running() {
@@ -120,7 +122,7 @@ func (m *Manager) stopSocket(st *state) {
 	m.disarmSocket(st)
 	m.closeListeners(st)
 	if st.running() {
-		m.setState(st, stateInactive, "dead")
+		m.setState(st, StateInactive, SubDead)
 		m.unitDeactivated(st)
 	}
 }
@@ -130,9 +132,9 @@ func (m *Manager) closeListeners(st *state) {
 		if err := errors.Join(l.file.Close(), l.closer.Close()); err != nil && !errors.Is(err, net.ErrClosed) {
 			m.ulog(st, "closing %s: %v", l.spec, err)
 		}
-		if l.spec.Unix != "" && st.u.Socket.RemoveOnStop {
-			if err := os.Remove(l.spec.Unix); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				m.ulog(st, "removing %s: %v", l.spec.Unix, err)
+		if l.spec.Network.Unix() && st.u.Socket.RemoveOnStop {
+			if err := os.Remove(l.spec.Address); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				m.ulog(st, "removing %s: %v", l.spec.Address, err)
 			}
 		}
 	}
@@ -151,7 +153,7 @@ func (m *Manager) armSocket(st *state) {
 	}
 	watch := &socketWatch{stop: w}
 	st.watch = watch
-	m.setState(st, stateActive, "listening")
+	m.setState(st, StateActive, SubListening)
 	fds := make([]unix.PollFd, 0, len(st.listeners)+1)
 	for _, l := range st.listeners {
 		fds = append(fds, unix.PollFd{Fd: int32(l.file.Fd()), Events: unix.POLLIN}) //nolint:gosec
@@ -225,7 +227,7 @@ func (m *Manager) socketTriggered(st *state) {
 		m.failSocket(st)
 		return
 	}
-	m.setState(st, stateActive, "running")
+	m.setState(st, StateActive, SubRunning)
 	if svc.running() || m.jobs[target] != nil {
 		return
 	}
@@ -241,8 +243,8 @@ func (m *Manager) socketTriggered(st *state) {
 func (m *Manager) failSocket(st *state) {
 	m.disarmSocket(st)
 	m.closeListeners(st)
-	st.result = "service-start-failed"
-	m.setState(st, stateFailed, "failed")
+	st.result = ResultServiceStartFailed
+	m.setState(st, StateFailed, SubFailed)
 	m.unitDeactivated(st)
 }
 
@@ -250,11 +252,11 @@ func (m *Manager) retrigger(st *state) {
 	switch {
 	case st.u.Timer != nil:
 		m.schedule(st)
-	case st.u.Socket != nil && st.active == stateActive:
+	case st.u.Socket != nil && st.active == StateActive:
 		svc := m.states[st.u.Socket.Service]
 		if svc != nil && svc.running() {
 			m.disarmSocket(st)
-			m.setState(st, stateActive, "running")
+			m.setState(st, StateActive, SubRunning)
 			return
 		}
 		m.armSocket(st)
