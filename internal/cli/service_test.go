@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/stubbedev/phix/internal/supervisor"
+	"github.com/stubbedev/phix/internal/ui"
 )
 
 func TestMain(m *testing.M) {
@@ -201,6 +204,28 @@ func TestServiceExecRejectsOutOfRangeUMask(t *testing.T) {
 		_, errOut, code := h.run("", "service", "exec", "--umask", mask, "--", "/bin/true", "true")
 		if code != 2 || !strings.Contains(errOut, `"`+mask+`"`) {
 			t.Errorf("service exec --umask %s: exit %d, stderr %q; want exit 2 naming the mask", mask, code, errOut)
+		}
+	}
+}
+
+func BenchmarkWriteStatusTable(b *testing.B) {
+	now := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
+	statuses := make([]supervisor.UnitStatus, 300)
+	for i := range statuses {
+		statuses[i] = supervisor.UnitStatus{
+			Name:        "svc-" + strconv.Itoa(i) + ".service",
+			Kind:        "service",
+			Description: "Service",
+			Active:      "active",
+			Sub:         "running",
+			Since:       now.Add(-time.Duration(i) * time.Minute),
+			MainPID:     1000 + i,
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := writeStatusTable(io.Discard, ui.Style{}, statuses, now); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

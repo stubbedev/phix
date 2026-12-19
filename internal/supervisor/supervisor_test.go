@@ -126,7 +126,7 @@ func execHelper(args []string) {
 }
 
 type harness struct {
-	t      *testing.T
+	t      testing.TB
 	layout Layout
 	client Client
 	store  string
@@ -134,7 +134,7 @@ type harness struct {
 	done   chan error
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t testing.TB) *harness {
 	t.Helper()
 	root, err := os.MkdirTemp("", "phx")
 	if err != nil {

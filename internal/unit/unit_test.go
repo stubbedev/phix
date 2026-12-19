@@ -185,12 +185,12 @@ func TestEnvironmentFormats(t *testing.T) {
 }
 
 type tree struct {
-	t    *testing.T
+	t    testing.TB
 	root string
 	host Host
 }
 
-func newTree(t *testing.T) *tree {
+func newTree(t testing.TB) *tree {
 	root := t.TempDir()
 	tr := &tree{t: t, root: root, host: testHost(root)}
 	return tr
