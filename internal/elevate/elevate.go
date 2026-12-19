@@ -11,10 +11,15 @@ import (
 	"github.com/stubbedev/phix/internal/ui"
 )
 
-const refreshInterval = 50 * time.Second
+const (
+	refreshInterval = 50 * time.Second
+	program         = "sudo"
+	validateFlag    = "-v"
+	nonInteractive  = "-n"
+)
 
 func Command(argv ...string) []string {
-	return append([]string{"sudo"}, argv...)
+	return append([]string{program}, argv...)
 }
 
 type Session struct {
@@ -24,7 +29,7 @@ type Session struct {
 }
 
 func Start(ctx context.Context, r proc.Runner, c ui.Console) (*Session, error) {
-	validate := proc.Cmd{Argv: Command("-v"), Stdin: c.Stdin, Stdout: c.Stderr, Stderr: c.Stderr}
+	validate := proc.Cmd{Argv: Command(validateFlag), Stdin: c.Stdin, Stdout: c.Stderr, Stderr: c.Stderr}
 	if err := r.Run(ctx, validate); err != nil {
 		return nil, fmt.Errorf("validating sudo credentials: %w", err)
 	}
@@ -43,7 +48,7 @@ func (s *Session) keepAlive(ctx context.Context, log ui.Printer, interval time.D
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			refresh := proc.Cmd{Argv: Command("-n", "-v"), Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
+			refresh := proc.Cmd{Argv: Command(nonInteractive, validateFlag), Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
 			if err := s.runner.Run(ctx, refresh); err != nil && ctx.Err() == nil {
 				log.Warn("refreshing sudo credentials failed, sudo may prompt again: %v", err)
 			}

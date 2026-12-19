@@ -192,7 +192,7 @@ func readSpecialisations(generation string) ([]string, error) {
 }
 
 func readNixOSVersion(generation string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(generation, "nixos-version"))
+	data, err := os.ReadFile(filepath.Join(generation, nixosVersion))
 	if err != nil {
 		return "", fmt.Errorf("reading the NixOS version of %s: %w", generation, err)
 	}

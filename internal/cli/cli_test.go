@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/stubbedev/phix/internal/closure"
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/rebuild"
@@ -92,10 +93,10 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", h.home)
+	t.Setenv(config.EnvHome, h.home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(h.home, ".cache"))
-	t.Setenv("PHIX_CONFIG", cfgPath)
-	t.Setenv("PHIX_FLAKE_DIR", link)
+	t.Setenv(config.EnvConfig, cfgPath)
+	t.Setenv(config.EnvFlakeDir, link)
 	t.Setenv("SOPS_AGE_KEY_FILE", "")
 	t.Chdir(filepath.Join(dir, "elsewhere"))
 	return h
@@ -159,7 +160,7 @@ func command(t *testing.T, name string, args ...string) string {
 func TestHelp(t *testing.T) {
 	h := newHarness(t)
 	out := h.mustRun("", "help")
-	for _, want := range []string{"Usage:", "Rebuild:", "Maintenance:", "switch", "dry-activate", "trust", "secret", "service", "PHIX_FLAKE_DIR"} {
+	for _, want := range []string{"Usage:", "Rebuild:", "Maintenance:", "switch", "dry-activate", "trust", "secret", "service", config.EnvFlakeDir} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help lacks %q:\n%s", want, out)
 		}
@@ -274,7 +275,7 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 
 func TestMissingConfig(t *testing.T) {
 	newHarness(t)
-	t.Setenv("PHIX_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv(config.EnvConfig, filepath.Join(t.TempDir(), "missing.json"))
 	var out, errOut bytes.Buffer
 	code := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errOut}, Terminal{}).Run(context.Background(), []string{"switch"})
 	if code != 1 || !strings.Contains(errOut.String(), "missing.json") {
@@ -305,7 +306,7 @@ func (w *hangUpAfter) Write(p []byte) (int, error) {
 
 func TestMCPServesStdioWithoutConfig(t *testing.T) {
 	newHarness(t)
-	t.Setenv("PHIX_CONFIG", filepath.Join(t.TempDir(), "missing.yaml"))
+	t.Setenv(config.EnvConfig, filepath.Join(t.TempDir(), "missing.yaml"))
 	in, client := io.Pipe()
 	out := &hangUpAfter{reply: `"id":2,"result"`, hangUp: func() { client.Close() }}
 	go func() {
@@ -554,11 +555,11 @@ func TestNixFlagsTranslate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "--show-trace --print-build-logs -v -v --max-jobs auto --cores 4 --option substitute false --override-input nixpkgs path:/x --repair x"
+	want := "--show-trace --print-build-logs --max-jobs auto --cores 4 -v -v --option substitute false --override-input nixpkgs path:/x --repair x"
 	if strings.Join(got.Extra, " ") != want || got.Bootloader != rebuild.InstallBootloader || got.Detail != rebuild.DetailFull || got.Confirm != nil {
 		t.Fatalf("options = %+v\nwant extra %q", got, want)
 	}
-	if got.Diff != (rebuild.DiffOptions{Mode: rebuild.DiffNever, Full: true}) {
+	if got.Diff != (rebuild.DiffOptions{Mode: rebuild.DiffNever, Render: closure.RenderOptions{Full: true, FullFlag: "--diff-full"}}) {
 		t.Fatalf("diff options = %+v", got.Diff)
 	}
 	if got, err := parseRebuildFlags(t, Terminal{}, rebuild.Build); err != nil || got.Diff.Mode != rebuild.DiffAuto {
@@ -726,7 +727,7 @@ func TestPostSwitchRunsTheActivatedGenerationsHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := os.Getenv("PHIX_CONFIG")
+	cfgPath := os.Getenv(config.EnvConfig)
 	cfg, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)

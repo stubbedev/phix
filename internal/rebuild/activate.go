@@ -20,11 +20,12 @@ const (
 	systemdRuntimeDir     = "/run/systemd/system"
 	systemdOutputCatSince = 261
 	switchUnit            = "nixos-rebuild-switch-to-configuration"
+	systemdRun            = "systemd-run"
 )
 
 var (
 	systemdRunPrefix = []string{
-		"systemd-run",
+		systemdRun,
 		"-E", "LOCALE_ARCHIVE",
 		"-E", "NIXOS_INSTALL_BOOTLOADER",
 		"-E", "NIXOS_NO_CHECK",
@@ -120,7 +121,7 @@ func switchToConfiguration(ctx context.Context, rt Runtime, toplevel string, v V
 			argv = append(argv, key+"="+v)
 		}
 	}
-	prefix, err := systemdRun(ctx, rt)
+	prefix, err := systemdRunWrapper(ctx, rt)
 	if err != nil {
 		return err
 	}
@@ -130,7 +131,7 @@ func switchToConfiguration(ctx context.Context, rt Runtime, toplevel string, v V
 	return indent.Run(ctx, rt.Runner, rt.Console.Log(), cmd, a.detail.Format(activationFormat()))
 }
 
-func systemdRun(ctx context.Context, rt Runtime) ([]string, error) {
+func systemdRunWrapper(ctx context.Context, rt Runtime) ([]string, error) {
 	info, err := os.Stat(rt.Paths.Systemd)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -141,7 +142,7 @@ func systemdRun(ctx context.Context, rt Runtime) ([]string, error) {
 	if !info.IsDir() {
 		return nil, nil
 	}
-	out, err := proc.Output(ctx, proc.Quiet(rt.Runner), proc.Cmd{Argv: []string{"systemd-run", "--version"}, Stdin: rt.Console.Stdin})
+	out, err := proc.Output(ctx, proc.Quiet(rt.Runner), proc.Cmd{Argv: []string{systemdRun, "--version"}, Stdin: rt.Console.Stdin})
 	if err != nil {
 		return nil, fmt.Errorf("checking the systemd version: %w", err)
 	}

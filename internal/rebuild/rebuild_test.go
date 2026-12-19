@@ -109,10 +109,10 @@ func makeGeneration(t *testing.T, dir string, id int, version, kernel string) {
 	if err := os.MkdirAll(filepath.Join(target, "kernel-modules", "lib", "modules", kernel), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(target, "nixos-version"), []byte(version+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(target, nixosVersion), []byte(version+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(target, "activate"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(target, activateScript), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, generationPath(filepath.Join(dir, "profiles", "system"), id)); err != nil {

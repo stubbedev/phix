@@ -24,6 +24,24 @@ import (
 	"github.com/stubbedev/phix/internal/usage"
 )
 
+const (
+	installBootloaderFlag = "install-bootloader"
+	askFlag               = "ask"
+	diffFlag              = "diff"
+	diffFullFlag          = "diff-full"
+	fullFlag              = "full"
+	jsonFlag              = "json"
+	fullUsage             = "also show packages whose size changed by under 1 MiB"
+)
+
+var (
+	gcSwitches = []passFlag{
+		{"--delete-old", "d", "delete all old generations of all profiles"},
+		{"--dry-run", "", "show what would be deleted"},
+	}
+	gcOlderThan = passFlag{"--delete-older-than", "", "delete generations older than a period, e.g. 14d"}
+)
+
 type rebuildFlags struct {
 	nix               *nixFlags
 	installBootloader bool
@@ -50,16 +68,17 @@ func addRebuildFlags(cmd *cobra.Command, v rebuild.Verb) (*rebuildFlags, error) 
 	f := &rebuildFlags{nix: addNixFlags(cmd)}
 	fs := cmd.Flags()
 	if v.Activates() {
-		fs.BoolVar(&f.installBootloader, "install-bootloader", false, "reinstall the bootloader")
-		fs.BoolVar(&f.ask, "ask", false, "ask for confirmation after the closure diff, before activating")
+		fs.BoolVar(&f.installBootloader, installBootloaderFlag, false, "reinstall the bootloader")
+		fs.BoolVar(&f.ask, askFlag, false, "ask for confirmation after the closure diff, before activating")
 	}
 	if !v.ComparesClosures() {
 		return f, nil
 	}
-	fs.Var(diffModeValue{&f.diff.Mode}, "diff", "closure diff: auto (warn if it fails), always (fail the rebuild if it fails) or never")
-	fs.BoolVar(&f.diff.Full, "diff-full", false, "also show packages whose size changed by under 1 MiB")
-	if err := cmd.RegisterFlagCompletionFunc("diff", cobra.FixedCompletions(rebuild.DiffModeNames(), cobra.ShellCompDirectiveNoFileComp)); err != nil {
-		return nil, fmt.Errorf("registering --diff completion: %w", err)
+	f.diff.Render.FullFlag = "--" + diffFullFlag
+	fs.Var(diffModeValue{&f.diff.Mode}, diffFlag, "closure diff: auto (warn if it fails), always (fail the rebuild if it fails) or never")
+	fs.BoolVar(&f.diff.Render.Full, diffFullFlag, false, fullUsage)
+	if err := cmd.RegisterFlagCompletionFunc(diffFlag, cobra.FixedCompletions(rebuild.DiffModeNames(), cobra.ShellCompDirectiveNoFileComp)); err != nil {
+		return nil, fmt.Errorf("registering --%s completion: %w", diffFlag, err)
 	}
 	return f, nil
 }
@@ -78,7 +97,7 @@ func (a *App) rebuildOptions(f *rebuildFlags, cmd *cobra.Command, args []string)
 	}
 	if f.ask {
 		if !a.terminal.StdinTTY {
-			return rebuild.Options{}, usage.Errorf("%s --ask: stdin is not a terminal to answer on", cmd.CommandPath())
+			return rebuild.Options{}, usage.Errorf("%s --%s: stdin is not a terminal to answer on", cmd.CommandPath(), askFlag)
 		}
 		opts.Confirm = a.confirm
 	}
@@ -160,7 +179,7 @@ func (a *App) postSwitch(ctx context.Context, rt rebuild.Runtime, generation str
 func (a *App) runHook(ctx context.Context, rt rebuild.Runtime, hook config.Hook, generation string, detail rebuild.Detail) error {
 	log := rt.Console.Log()
 	log.StepWith(log.Style.Icons().Hook, "%s", hook.Description)
-	env := []string{"PHIX_FLAKE=" + rt.Config.Flake}
+	env := []string{config.EnvHookFlake + "=" + rt.Config.Flake}
 	for _, v := range hook.Env {
 		env = append(env, v.Name+"="+v.Value)
 	}
@@ -259,7 +278,7 @@ func (a *App) generationsCmd() *cobra.Command {
 			return rebuild.WriteGenerations(a.console.Stdout, a.console.OutStyle, gens)
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", false, "print the generations as JSON")
+	cmd.Flags().BoolVar(&asJSON, jsonFlag, false, "print the generations as JSON")
 	return cmd
 }
 
@@ -288,12 +307,12 @@ taken as a store path or a link to one, such as ./result.`,
 			if err != nil {
 				return err
 			}
-			opts := closure.RenderOptions{Full: full, FullFlag: "--full"}
+			opts := closure.RenderOptions{Full: full, FullFlag: "--" + fullFlag}
 			closure.WriteHeader(a.console.Stdout, a.console.OutStyle, oldPath, newPath)
 			return closure.Compare(cmd.Context(), a.runner, a.console.Stdout, a.console.OutStyle, oldPath, newPath, opts)
 		},
 	}
-	cmd.Flags().BoolVar(&full, "full", false, "also show packages whose size changed by under 1 MiB")
+	cmd.Flags().BoolVar(&full, fullFlag, false, fullUsage)
 	return cmd
 }
 
@@ -313,25 +332,14 @@ func diffPair(profile string, args []string) (string, string, error) {
 }
 
 func (a *App) gcCmd() *cobra.Command {
-	var deleteOld, dryRun bool
-	var olderThan string
+	var passed passThrough
 	cmd := &cobra.Command{
 		Use:     "gc [flags] [-- nix-collect-garbage args]",
-		Short:   "Collect garbage: nix-collect-garbage -d unless other flags are given",
+		Short:   "Collect garbage: nix-collect-garbage " + strings.Join(rebuild.DefaultGCArgs(), " ") + " unless other flags are given",
 		GroupID: groupRebuild,
 		Args:    noPositionalBeforeDash,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var gcArgs []string
-			if deleteOld {
-				gcArgs = append(gcArgs, "--delete-old")
-			}
-			if olderThan != "" {
-				gcArgs = append(gcArgs, "--delete-older-than", olderThan)
-			}
-			if dryRun {
-				gcArgs = append(gcArgs, "--dry-run")
-			}
-			gcArgs = append(gcArgs, argsAfterDash(cmd, args)...)
+			gcArgs := append(passed.argv(), argsAfterDash(cmd, args)...)
 			rt, err := a.runtime()
 			if err != nil {
 				return err
@@ -340,9 +348,8 @@ func (a *App) gcCmd() *cobra.Command {
 		},
 		ValidArgsFunction: cobra.NoFileCompletions,
 	}
-	cmd.Flags().BoolVarP(&deleteOld, "delete-old", "d", false, "delete all old generations of all profiles")
-	cmd.Flags().StringVar(&olderThan, "delete-older-than", "", "delete generations older than a period, e.g. 14d")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be deleted")
+	passed = addPassThrough(cmd.Flags(), gcSwitches, []passFlag{gcOlderThan})
+	cmd.Flags().String(gcOlderThan.name(), "", gcOlderThan.usage)
 	return cmd
 }
 
@@ -353,7 +360,7 @@ func repo(rt rebuild.Runtime) flake.Repo {
 func (a *App) updateCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:               "update",
-		Short:             "Pull, update the flake inputs, commit and push flake.lock",
+		Short:             "Pull, update the flake inputs, commit and push " + flake.LockFile,
 		GroupID:           groupMaintain,
 		Args:              noArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,

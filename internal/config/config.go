@@ -16,11 +16,14 @@ import (
 )
 
 const (
-	Name           = "phix"
-	configFile     = "config.yaml"
-	EnvConfig      = "PHIX_CONFIG"
-	EnvFlakeDir    = "PHIX_FLAKE_DIR"
-	EnvNixOSConfig = "PHIX_NIXOS_CONFIG"
+	Name             = "phix"
+	FileName         = "config.yaml"
+	EnvConfig        = "PHIX_CONFIG"
+	EnvFlakeDir      = "PHIX_FLAKE_DIR"
+	EnvNixOSConfig   = "PHIX_NIXOS_CONFIG"
+	EnvHookFlake     = "PHIX_FLAKE"
+	EnvXDGConfigHome = "XDG_CONFIG_HOME"
+	EnvHome          = "HOME"
 )
 
 type Platform int
@@ -189,14 +192,14 @@ func DefaultPath(getenv func(string) string) (string, error) {
 	if p := getenv(EnvConfig); p != "" {
 		return p, nil
 	}
-	if x := getenv("XDG_CONFIG_HOME"); x != "" {
-		return filepath.Join(x, Name, configFile), nil
+	if x := getenv(EnvXDGConfigHome); x != "" {
+		return filepath.Join(x, Name, FileName), nil
 	}
-	home := getenv("HOME")
+	home := getenv(EnvHome)
 	if home == "" {
-		return "", errors.New("locating the phix config: none of PHIX_CONFIG, XDG_CONFIG_HOME or HOME is set")
+		return "", fmt.Errorf("locating the %s config: none of %s, %s or %s is set", Name, EnvConfig, EnvXDGConfigHome, EnvHome)
 	}
-	return filepath.Join(home, ".config", Name, configFile), nil
+	return filepath.Join(home, ".config", Name, FileName), nil
 }
 
 func CacheDir() (string, error) {

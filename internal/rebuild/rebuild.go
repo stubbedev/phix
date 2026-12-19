@@ -27,7 +27,16 @@ import (
 const (
 	androidQuestion = "Activate this configuration?"
 	androidOutput   = "activationPackage"
+	activateScript  = "activate"
+	nixEnv          = "nix-env"
+	collectGarbage  = "nix-collect-garbage"
+	profileFlag     = "-p"
+	nixosVersion    = "nixos-version"
 )
+
+var defaultGCArgs = []string{"--delete-old"}
+
+func DefaultGCArgs() []string { return slices.Clone(defaultGCArgs) }
 
 type Runtime struct {
 	Config   config.Config
@@ -72,11 +81,9 @@ func ParseDiffMode(s string) (DiffMode, error) {
 func (m DiffMode) String() string { return diffModeNames[m] }
 
 type DiffOptions struct {
-	Mode DiffMode
-	Full bool
+	Mode   DiffMode
+	Render closure.RenderOptions
 }
-
-const diffFullFlag = "--diff-full"
 
 var ErrDeclined = errors.New("declined to activate the new configuration")
 
@@ -109,7 +116,7 @@ func buildStep(rt Runtime) {
 
 func Run(ctx context.Context, rt Runtime, v Verb, opts Options) (string, error) {
 	if opts.Bootloader == InstallBootloader && !v.Activates() {
-		return "", fmt.Errorf("%s: --install-bootloader only applies to verbs that activate", v)
+		return "", fmt.Errorf("%s: installing the bootloader only applies to verbs that activate", v)
 	}
 	return platformFlows[rt.Config.Platform].run(ctx, rt, v, opts)
 }
@@ -183,7 +190,7 @@ func runAndroid(ctx context.Context, rt Runtime, v Verb, opts Options) (string, 
 			return "", err
 		}
 		rt.Console.Log().StepWith(rt.Console.ErrStyle.Icons().Activate, "%s", spec.step)
-		activate := proc.Cmd{Argv: []string{filepath.Join(path, "activate")}, Stdin: rt.Console.Stdin}
+		activate := proc.Cmd{Argv: []string{filepath.Join(path, activateScript)}, Stdin: rt.Console.Stdin}
 		if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), activate, opts.Detail.Format(activationFormat())); err != nil {
 			return "", err
 		}
@@ -251,7 +258,7 @@ func (b buildSpec) argv() []string {
 }
 
 func (b buildSpec) buildLogs() bool {
-	return slices.Contains(b.extra, "-L") || slices.Contains(b.extra, "--print-build-logs")
+	return slices.Contains(b.extra, nixcmd.PrintBuildLogsShort) || slices.Contains(b.extra, nixcmd.PrintBuildLogs)
 }
 
 func nixBuild(ctx context.Context, rt Runtime, spec buildSpec) (string, error) {
@@ -327,7 +334,7 @@ func diffClosures(ctx context.Context, rt Runtime, current, next string, opts Di
 		return fmt.Errorf("checking the current generation %s: %w", current, err)
 	}
 	c.Log().StepWith(c.ErrStyle.Icons().Diff, "Comparing changes")
-	err := closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, current, next, closure.RenderOptions{Full: opts.Full, FullFlag: diffFullFlag})
+	err := closure.Compare(ctx, rt.Runner, c.Stderr, c.ErrStyle, current, next, opts.Render)
 	if err != nil && opts.Mode == DiffAuto {
 		c.Log().Warn("skipping the closure diff (--diff always makes this fatal): %v", err)
 		return nil
@@ -336,10 +343,10 @@ func diffClosures(ctx context.Context, rt Runtime, current, next string, opts Di
 }
 
 func setProfile(ctx context.Context, rt Runtime, toplevel string) error {
-	if _, err := os.Stat(filepath.Join(toplevel, "nixos-version")); err != nil {
+	if _, err := os.Stat(filepath.Join(toplevel, nixosVersion)); err != nil {
 		return fmt.Errorf("refusing to activate %s, it does not look like a NixOS system: %w", toplevel, err)
 	}
-	argv := elevate.Command("nix-env", "-p", rt.Paths.Profile, "--set", toplevel)
+	argv := elevate.Command(nixEnv, profileFlag, rt.Paths.Profile, "--set", toplevel)
 	return indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable)
 }
 
@@ -363,9 +370,9 @@ func Rollback(ctx context.Context, rt Runtime, generation int) error {
 
 func rollbackNixOS(ctx context.Context, rt Runtime, generation int) error {
 	profile := rt.Paths.Profile
-	argv := elevate.Command("nix-env", "--rollback", "-p", profile)
+	argv := elevate.Command(nixEnv, "--rollback", profileFlag, profile)
 	if generation > 0 {
-		argv = elevate.Command("nix-env", "--switch-generation", strconv.Itoa(generation), "-p", profile)
+		argv = elevate.Command(nixEnv, "--switch-generation", strconv.Itoa(generation), profileFlag, profile)
 	}
 	rt.Console.Log().Step("Rolling back the system profile")
 	if err := indent.Run(ctx, rt.Runner, rt.Console.Log(), proc.Cmd{Argv: argv, Stdin: rt.Console.Stdin}, ui.Notable); err != nil {
@@ -388,7 +395,7 @@ func rollbackAndroid(ctx context.Context, rt Runtime, generation int) error {
 		}
 		target = previous
 	}
-	activate := filepath.Join(target, "activate")
+	activate := filepath.Join(target, activateScript)
 	info, err := os.Stat(activate)
 	if err != nil || info.Mode()&0o111 == 0 {
 		return fmt.Errorf("rolling back to %s: no executable activate script, the generation is broken or garbage collected", target)
@@ -418,9 +425,9 @@ func Repl(ctx context.Context, rt Runtime, extra []string) error {
 
 func GC(ctx context.Context, rt Runtime, args []string) error {
 	if len(args) == 0 {
-		args = []string{"-d"}
+		args = defaultGCArgs
 	}
-	argv := append([]string{"nix-collect-garbage"}, args...)
+	argv := append([]string{collectGarbage}, args...)
 	if rt.Config.Platform.RootProfile() {
 		argv = elevate.Command(argv...)
 	}

@@ -4,6 +4,9 @@ const (
 	Program              = "nix"
 	Features             = "nix-command flakes"
 	experimentalFeatures = "--extra-experimental-features"
+
+	PrintBuildLogs      = "--print-build-logs"
+	PrintBuildLogsShort = "-L"
 )
 
 func Argv(args ...string) []string {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -25,6 +26,13 @@ const (
 	groupRebuild  = "rebuild"
 	groupMaintain = "maintain"
 	groupExtra    = "extra"
+
+	exitOK      = 0
+	exitFailure = 1
+	exitUsage   = 2
+
+	attrFlag        = "attr"
+	declinedMessage = "Not activating, nothing was changed"
 )
 
 var reservedNames = []string{"help", "completion"}
@@ -54,8 +62,8 @@ func Main(args []string) int {
 	streams := proc.Streams{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
 	terminal, err := detectTerminal(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "phix: %v\n", err)
-		return 2
+		fmt.Fprintf(os.Stderr, "%s: %v\n", config.Name, err)
+		return exitUsage
 	}
 	return New(streams, terminal).Run(ctx, args)
 }
@@ -103,14 +111,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = root.ExecuteContext(ctx)
 	}
 	if err == nil {
-		return 0
+		return exitOK
 	}
 	if silent, ok := errors.AsType[*silentExit](err); ok {
 		return silent.code
 	}
 	if errors.Is(err, rebuild.ErrDeclined) {
-		a.console.Log().Warn("Not activating, nothing was changed")
-		return 1
+		a.console.Log().Warn(declinedMessage)
+		return exitFailure
 	}
 	a.console.Log().Error(err)
 	return exitCode(err)
@@ -124,12 +132,12 @@ func (e *silentExit) Error() string { return fmt.Sprintf("exit status %d", e.cod
 
 func exitCode(err error) int {
 	if usage.Is(err) {
-		return 2
+		return exitUsage
 	}
-	if code, ok := proc.ExitCode(err); ok && code > 0 {
+	if code, ok := proc.ExitCode(err); ok && code > exitOK {
 		return code
 	}
-	return 1
+	return exitFailure
 }
 
 func (a *App) config() (config.Config, error) {
@@ -139,7 +147,7 @@ func (a *App) config() (config.Config, error) {
 	cfg := a.cfg
 	if a.attr != "" {
 		if err := config.ValidateAttr(a.attr); err != nil {
-			return config.Config{}, usage.Wrap(fmt.Errorf("--attr: %w", err))
+			return config.Config{}, usage.Wrap(fmt.Errorf("--%s: %w", attrFlag, err))
 		}
 		cfg.Attr = a.attr
 	}
@@ -176,15 +184,7 @@ and maintains the flake: input updates, sops secrets and age recipients.
 Rebuilds evaluate and build as you with nix build, show the closure diff
 against the running generation, and only activation runs as root.
 
-Environment:
-  PHIX_CONFIG        config file (default: $XDG_CONFIG_HOME/phix/config.yaml)
-  PHIX_FLAKE_DIR     flake directory, overriding the config
-  PHIX_NIXOS_CONFIG  nixosConfigurations attribute, overriding the config
-                     (--attr overrides both)
-  NO_COLOR           disable colored output
-  FORCE_COLOR        color output even when it is not a terminal
-  NERD_FONTS         1 to use Nerd Font icons (needs a Nerd Font); the default
-                     icons render the same in every terminal and font`,
+` + environmentHelp(),
 		Version:       version.Version,
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -201,8 +201,8 @@ Environment:
 	root.SetOut(a.console.Stdout)
 	root.SetErr(a.console.Stderr)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return usage.Wrap(err) })
-	root.PersistentFlags().StringVar(&a.attr, "attr", "", "configuration attribute to build, overriding the config and PHIX_NIXOS_CONFIG")
-	if err := root.RegisterFlagCompletionFunc("attr", a.completeHostAttrs); err != nil {
+	root.PersistentFlags().StringVar(&a.attr, attrFlag, "", "configuration attribute to build, overriding the config and "+config.EnvNixOSConfig)
+	if err := root.RegisterFlagCompletionFunc(attrFlag, a.completeHostAttrs); err != nil {
 		return nil, fmt.Errorf("registering --attr completion: %w", err)
 	}
 	root.AddGroup(
@@ -253,6 +253,38 @@ Environment:
 		root.AddCommand(a.externalCmd(c))
 	}
 	return root, nil
+}
+
+type envHelp struct {
+	name  string
+	lines []string
+}
+
+func environmentHelp() string {
+	vars := []envHelp{
+		{config.EnvConfig, []string{"config file (default: $" + config.EnvXDGConfigHome + "/" + config.Name + "/" + config.FileName + ")"}},
+		{config.EnvFlakeDir, []string{"flake directory, overriding the config"}},
+		{config.EnvNixOSConfig, []string{config.NixOS.Configurations() + " attribute, overriding the config", "(--" + attrFlag + " overrides both)"}},
+		{ui.EnvNoColor, []string{"disable colored output"}},
+		{ui.EnvForceColor, []string{"color output even when it is not a terminal"}},
+		{ui.EnvNerdFonts, []string{"1 to use Nerd Font icons (needs a Nerd Font); the default", "icons render the same in every terminal and font"}},
+	}
+	width := 0
+	for _, v := range vars {
+		width = max(width, len(v.name))
+	}
+	var b strings.Builder
+	b.WriteString("Environment:")
+	for _, v := range vars {
+		for i, line := range v.lines {
+			name := ""
+			if i == 0 {
+				name = v.name
+			}
+			b.WriteString("\n  " + ui.PadRight(name, width) + "  " + line)
+		}
+	}
+	return b.String()
 }
 
 func exclusive(cmd *cobra.Command) *cobra.Command {

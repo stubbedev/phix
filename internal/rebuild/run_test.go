@@ -58,7 +58,7 @@ func (h *host) toplevel(name string) string {
 	if err := os.MkdirAll(filepath.Join(path, "bin"), 0o755); err != nil {
 		h.t.Fatal(err)
 	}
-	for file, body := range map[string]string{"nixos-version": "26.11\n", "activate": "#!/bin/sh\n"} {
+	for file, body := range map[string]string{nixosVersion: "26.11\n", activateScript: "#!/bin/sh\n"} {
 		if err := os.WriteFile(filepath.Join(path, file), []byte(body), 0o755); err != nil {
 			h.t.Fatal(err)
 		}
@@ -359,7 +359,7 @@ func TestRunAndroid(t *testing.T) {
 	h.expectBuild(next)
 	h.runner.On(proctest.Reply{Stdout: closureJSON(t, "hello-2.12")}, "--recursive", h.paths.Profile)
 	h.runner.On(proctest.Reply{Stdout: closureJSON(t, "hello-2.13")}, "--recursive", next)
-	h.runner.On(proctest.Reply{Stdout: "Activating home-manager\n", Do: func(proc.Cmd) { h.link(2, next) }}, filepath.Join(next, "activate"))
+	h.runner.On(proctest.Reply{Stdout: "Activating home-manager\n", Do: func(proc.Cmd) { h.link(2, next) }}, filepath.Join(next, activateScript))
 	var asked string
 	path, err := Run(t.Context(), h.runtime(config.Android), Switch, Options{Confirm: func(q string) (bool, error) { asked = q; return true, nil }})
 	if err != nil || path != next || asked != androidQuestion {
@@ -421,8 +421,8 @@ func TestRollbackNixOS(t *testing.T) {
 func TestRollbackAndroid(t *testing.T) {
 	h := newHost(t, config.Android)
 	h.link(2, h.toplevel("next"))
-	previous := filepath.Join(generationPath(h.paths.Profile, 1), "activate")
-	explicit := filepath.Join(generationPath(h.paths.Profile, 2), "activate")
+	previous := filepath.Join(generationPath(h.paths.Profile, 1), activateScript)
+	explicit := filepath.Join(generationPath(h.paths.Profile, 2), activateScript)
 	h.runner.On(proctest.Reply{}, previous)
 	h.runner.On(proctest.Reply{}, explicit)
 	if err := Rollback(t.Context(), h.runtime(config.Android), 0); err != nil {
@@ -450,7 +450,7 @@ func TestGC(t *testing.T) {
 		if err := GC(t.Context(), h.runtime(platform), []string{"--delete-older-than", "14d"}); err != nil {
 			t.Fatal(err)
 		}
-		want := [][]string{append(slices.Clone(prefix), "-d"), append(slices.Clone(prefix), "--delete-older-than", "14d")}
+		want := [][]string{append(slices.Clone(prefix), defaultGCArgs...), append(slices.Clone(prefix), "--delete-older-than", "14d")}
 		if got := h.runner.Argvs(); !slices.EqualFunc(got, want, slices.Equal) {
 			t.Errorf("%s: commands = %q, want %q", platform, got, want)
 		}

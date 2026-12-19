@@ -141,9 +141,9 @@ func TestDefaultPath(t *testing.T) {
 		vars map[string]string
 		want string
 	}{
-		{map[string]string{EnvConfig: "/x.yaml", "HOME": "/h"}, "/x.yaml"},
-		{map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/h"}, "/xdg/phix/config.yaml"},
-		{map[string]string{"HOME": "/h"}, "/h/.config/phix/config.yaml"},
+		{map[string]string{EnvConfig: "/x.yaml", EnvHome: "/h"}, "/x.yaml"},
+		{map[string]string{EnvXDGConfigHome: "/xdg", EnvHome: "/h"}, "/xdg/phix/config.yaml"},
+		{map[string]string{EnvHome: "/h"}, "/h/.config/phix/config.yaml"},
 	}
 	for _, c := range cases {
 		got, err := DefaultPath(env(c.vars))

@@ -19,7 +19,19 @@ import (
 
 const (
 	networkTimeout = 2 * time.Minute
-	lockFile       = "flake.lock"
+	LockFile       = "flake.lock"
+	gitProgram     = "git"
+	gitQuiet       = "--quiet"
+	gitDotDir      = ".git"
+	upstreamRef    = "@{u}"
+	commitMessage  = "chore: update " + LockFile
+	exitDiffers    = 1
+	exitNoUpstream = 1
+)
+
+var (
+	pullArgs = []string{"pull", "--rebase", "--autostash", gitQuiet}
+	pushArgs = []string{"push", gitQuiet}
 )
 
 type Repo struct {
@@ -31,8 +43,8 @@ type Repo struct {
 
 func (r Repo) git(args ...string) proc.Cmd {
 	argv := append([]string{
-		"git", "-C", r.Dir,
-		"-c", "merge.flakelock.name=keep current flake.lock (regenerated)",
+		gitProgram, "-C", r.Dir,
+		"-c", "merge.flakelock.name=keep current " + LockFile + " (regenerated)",
 		"-c", "merge.flakelock.driver=true",
 	}, args...)
 	return r.Console.Cmd(argv...)
@@ -50,7 +62,7 @@ func (r Repo) runRemote(ctx context.Context, args ...string) error {
 
 func Update(ctx context.Context, r Repo) error {
 	r.Console.Log().Step("Updating flake inputs")
-	if _, err := os.Stat(filepath.Join(r.Dir, ".git")); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(r.Dir, gitDotDir)); errors.Is(err, fs.ErrNotExist) {
 		return r.updateLock(ctx)
 	} else if err != nil {
 		return fmt.Errorf("checking whether %s is a git checkout: %w", r.Dir, err)
@@ -77,7 +89,7 @@ func Update(ctx context.Context, r Repo) error {
 }
 
 func (r Repo) updateLock(ctx context.Context) error {
-	path := filepath.Join(r.Dir, lockFile)
+	path := filepath.Join(r.Dir, LockFile)
 	before, err := readPins(path)
 	if err != nil {
 		return err
@@ -103,20 +115,20 @@ func (r Repo) updateLock(ctx context.Context) error {
 }
 
 func (r Repo) hasUpstream(ctx context.Context) (bool, error) {
-	cmd := r.git("rev-parse", "--verify", "--quiet", "@{u}")
+	cmd := r.git("rev-parse", "--verify", gitQuiet, upstreamRef)
 	cmd.Stdout = io.Discard
 	err := r.Runner.Run(ctx, cmd)
 	if err == nil {
 		return true, nil
 	}
-	if code, ok := proc.ExitCode(err); ok && code == 1 {
+	if code, ok := proc.ExitCode(err); ok && code == exitNoUpstream {
 		return false, nil
 	}
 	return false, fmt.Errorf("looking up the upstream of %s: %w", r.Dir, err)
 }
 
 func (r Repo) pull(ctx context.Context) error {
-	pullErr := r.runRemote(ctx, "pull", "--rebase", "--autostash", "--quiet")
+	pullErr := r.runRemote(ctx, pullArgs...)
 	if pullErr == nil {
 		return nil
 	}
@@ -152,22 +164,22 @@ func (r Repo) rebaseInProgress(ctx context.Context) (bool, error) {
 }
 
 func (r Repo) commitLock(ctx context.Context) (bool, error) {
-	err := r.runGit(ctx, "diff", "--quiet", "--", lockFile)
+	err := r.runGit(ctx, "diff", gitQuiet, "--", LockFile)
 	if err == nil {
 		return false, nil
 	}
-	if code, ok := proc.ExitCode(err); !ok || code != 1 {
-		return false, fmt.Errorf("checking %s for changes: %w", lockFile, err)
+	if code, ok := proc.ExitCode(err); !ok || code != exitDiffers {
+		return false, fmt.Errorf("checking %s for changes: %w", LockFile, err)
 	}
-	if err := r.runGit(ctx, "commit", "--quiet", "-m", "chore: update flake.lock", "--", lockFile); err != nil {
-		return false, fmt.Errorf("committing %s: %w", lockFile, err)
+	if err := r.runGit(ctx, "commit", gitQuiet, "-m", commitMessage, "--", LockFile); err != nil {
+		return false, fmt.Errorf("committing %s: %w", LockFile, err)
 	}
-	r.Console.Log().Done("Committed the updated %s", lockFile)
+	r.Console.Log().Done("Committed the updated %s", LockFile)
 	return true, nil
 }
 
 func (r Repo) push(ctx context.Context) {
-	firstPush := r.git("push", "--quiet")
+	firstPush := r.git(pushArgs...)
 	firstPush.Stderr = io.Discard
 	pushCtx, cancel := context.WithTimeout(ctx, networkTimeout)
 	defer cancel()
@@ -175,10 +187,10 @@ func (r Repo) push(ctx context.Context) {
 		return
 	}
 	if err := r.pull(ctx); err != nil {
-		r.Console.Log().Warn("%s committed locally; pulling before the push retry failed, resolve manually: %v", lockFile, err)
+		r.Console.Log().Warn("%s committed locally; pulling before the push retry failed, resolve manually: %v", LockFile, err)
 		return
 	}
-	if err := r.runRemote(ctx, "push", "--quiet"); err != nil {
-		r.Console.Log().Warn("%s committed locally; push failed, resolve manually: %v", lockFile, err)
+	if err := r.runRemote(ctx, pushArgs...); err != nil {
+		r.Console.Log().Warn("%s committed locally; push failed, resolve manually: %v", LockFile, err)
 	}
 }

@@ -39,10 +39,10 @@ func setupRepos(t *testing.T) (string, string) {
 	work := filepath.Join(dir, "work")
 	git(t, dir, "init", "--quiet", "--bare", "--initial-branch=master", upstream)
 	git(t, dir, "clone", "--quiet", upstream, work)
-	if err := os.WriteFile(filepath.Join(work, lockFile), []byte("{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, LockFile), []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	git(t, work, "add", lockFile)
+	git(t, work, "add", LockFile)
 	git(t, work, "commit", "--quiet", "-m", "init")
 	git(t, work, "push", "--quiet", "-u", "origin", "master")
 	return upstream, work
@@ -68,14 +68,14 @@ func TestCommitLockPushes(t *testing.T) {
 		t.Fatalf("committed an unchanged lock: %s", out)
 	}
 
-	if err := os.WriteFile(filepath.Join(work, lockFile), []byte(`{"v":2}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, LockFile), []byte(`{"v":2}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if committed, err := r.commitLock(ctx); err != nil || !committed {
 		t.Fatalf("commitLock = %v, %v", committed, err)
 	}
 	r.push(ctx)
-	if got := git(t, upstream, "log", "-1", "--format=%s"); got != "chore: update flake.lock" {
+	if got := git(t, upstream, "log", "-1", "--format=%s"); got != commitMessage {
 		t.Fatalf("upstream head = %q, output: %s", got, out)
 	}
 }
@@ -92,7 +92,7 @@ func TestCommitLockRebasesBeforeRetry(t *testing.T) {
 	git(t, other, "push", "--quiet")
 
 	r, out := repoFor(work)
-	if err := os.WriteFile(filepath.Join(work, lockFile), []byte(`{"v":3}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(work, LockFile), []byte(`{"v":3}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if committed, err := r.commitLock(t.Context()); err != nil || !committed {
@@ -100,7 +100,7 @@ func TestCommitLockRebasesBeforeRetry(t *testing.T) {
 	}
 	r.push(t.Context())
 	log := git(t, upstream, "log", "--format=%s")
-	if log != "chore: update flake.lock\nelsewhere\ninit" {
+	if log != commitMessage+"\nelsewhere\ninit" {
 		t.Fatalf("upstream log = %q, output: %s", log, out)
 	}
 }

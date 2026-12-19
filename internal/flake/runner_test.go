@@ -32,13 +32,13 @@ func newFakeRepo(t *testing.T, git bool) fakeRepo {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, lockFile), []byte(oldLock), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, LockFile), []byte(oldLock), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
 	runner := new(proctest.Runner)
 	runner.On(proctest.Reply{Do: func(proc.Cmd) {
-		if err := os.WriteFile(filepath.Join(dir, lockFile), []byte(newLock), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, LockFile), []byte(newLock), 0o644); err != nil {
 			t.Error(err)
 		}
 	}}, "flake", "update")
