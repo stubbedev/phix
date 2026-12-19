@@ -39,7 +39,8 @@ func loadBuildTimes(path string) (map[string]time.Duration, error) {
 }
 
 func mergeBuildTimes(known, measured map[string]time.Duration) map[string]time.Duration {
-	merged := maps.Clone(known)
+	merged := make(map[string]time.Duration, len(known)+len(measured))
+	maps.Copy(merged, known)
 	for name, d := range measured {
 		if d < minRecordedBuild {
 			continue

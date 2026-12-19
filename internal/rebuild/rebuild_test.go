@@ -3,6 +3,7 @@ package rebuild
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -415,5 +416,78 @@ func TestDoneMessages(t *testing.T) {
 	want := "✓ Switched to generation 2\n✓ Generation 2 boots next\n✓ Activated until the next reboot\n✓ Dry activation finished, nothing was changed\n"
 	if out.String() != want {
 		t.Fatalf("done messages:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+func TestEstimates(t *testing.T) {
+	measured := map[string]time.Duration{"linux": 20 * time.Minute}
+	cases := []struct {
+		name     string
+		existing string
+		measured map[string]time.Duration
+		known    map[string]time.Duration
+		saved    map[string]time.Duration
+		warning  string
+	}{
+		{name: "missing file", measured: measured, known: map[string]time.Duration{}, saved: measured},
+		{
+			name: "round trip", existing: `{"linux":600,"gcc":120}`, measured: measured,
+			known: map[string]time.Duration{"linux": 10 * time.Minute, "gcc": 2 * time.Minute},
+			saved: map[string]time.Duration{"linux": 15 * time.Minute, "gcc": 2 * time.Minute},
+		},
+		{
+			name: "nothing measured", existing: `{"gcc":120}`,
+			known: map[string]time.Duration{"gcc": 2 * time.Minute},
+			saved: map[string]time.Duration{"gcc": 2 * time.Minute},
+		},
+		{
+			name: "corrupt file", existing: `{"linux":`, measured: measured, known: map[string]time.Duration{}, saved: measured,
+			warning: "ignoring the build time cache, it will be rewritten",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "phix", buildTimesFile)
+			if c.existing != "" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(c.existing), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			log := ui.Printer{W: &out}
+			known := loadEstimates(log, path)
+			if !maps.Equal(known, c.known) {
+				t.Fatalf("loaded %v, want %v", known, c.known)
+			}
+			saveEstimates(log, path, known, c.measured)
+			if c.warning == "" && out.Len() > 0 || !strings.Contains(out.String(), c.warning) {
+				t.Fatalf("output = %q, want %q", out.String(), c.warning)
+			}
+			if c.measured == nil && c.existing != "" {
+				if data, _ := os.ReadFile(path); string(data) != c.existing {
+					t.Fatalf("rewrote the cache without measurements: %s", data)
+				}
+				return
+			}
+			saved, err := loadBuildTimes(path)
+			if err != nil || !maps.Equal(saved, c.saved) {
+				t.Fatalf("saved %v, %v; want %v", saved, err, c.saved)
+			}
+		})
+	}
+}
+
+func TestSaveEstimatesWarnsOnFailure(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	saveEstimates(ui.Printer{W: &out}, filepath.Join(blocker, buildTimesFile), nil, map[string]time.Duration{"x": time.Minute})
+	if !strings.Contains(out.String(), "saving build time estimates") {
+		t.Fatalf("output = %q", out.String())
 	}
 }
