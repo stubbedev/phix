@@ -135,14 +135,6 @@ func Quiet(r Runner) Runner {
 	})
 }
 
-func RunQuiet(ctx context.Context, c Cmd) error {
-	return Quiet(RunnerFunc(Run)).Run(ctx, c)
-}
-
-func OutputQuiet(ctx context.Context, c Cmd) ([]byte, error) {
-	return Output(ctx, Quiet(RunnerFunc(Run)), c)
-}
-
 type exitCoder interface {
 	error
 	ExitCode() int
