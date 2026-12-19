@@ -10,7 +10,11 @@ import (
 	"syscall"
 )
 
-const fileName = "run.lock"
+const (
+	FileName = "run.lock"
+	dirPerm  = 0o750
+	filePerm = 0o600
+)
 
 type HeldError struct {
 	Path  string
@@ -27,11 +31,11 @@ func (e *HeldError) Error() string {
 type Lock struct{ f *os.File }
 
 func Acquire(dir string) (*Lock, error) {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return nil, fmt.Errorf("creating the lock directory %s: %w", dir, err)
 	}
-	path := filepath.Join(dir, fileName)
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	path := filepath.Join(dir, FileName)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
