@@ -11,19 +11,30 @@ import (
 )
 
 const (
-	hrp           = "age"
-	pqHRP         = "age1pq"
-	keySize       = 32
-	pqKeySize     = 1184 + keySize
-	sshEd25519    = "ssh-ed25519"
-	bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	hrp            = "age"
+	pqHRP          = "age1pq"
+	keySize        = 32
+	mlkemKeySize   = 1184
+	pqKeySize      = mlkemKeySize + keySize
+	sshEd25519     = "ssh-ed25519"
+	bech32Charset  = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	bech32Sep      = '1'
+	checksumLen    = 6
+	wordBits       = 5
+	byteBits       = 8
+	sshLengthBytes = 4
+	notBech32      = 0xff
 )
 
 var (
-	keySizes     = map[string]int{hrp: keySize, pqHRP: pqKeySize}
-	fieldPrime   = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
-	bech32Values = func() map[byte]byte {
-		values := make(map[byte]byte, len(bech32Charset))
+	keySizes        = map[string]int{hrp: keySize, pqHRP: pqKeySize}
+	fieldPrime      = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
+	bech32Generator = [...]uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
+	bech32Values    = func() [256]byte {
+		var values [256]byte
+		for i := range values {
+			values[i] = notBech32
+		}
 		for i := range byte(len(bech32Charset)) {
 			values[bech32Charset[i]] = i
 		}
@@ -49,7 +60,7 @@ func ParseRecipient(s string) (Recipient, error) {
 	if !ok {
 		return "", fmt.Errorf("parsing age recipient %q: prefix %q, want %q or %q", s, gotHRP, hrp, pqHRP)
 	}
-	key, err := convertBits(data, 5, 8, false)
+	key, err := convertBits(data, wordBits, byteBits, false)
 	if err != nil {
 		return "", fmt.Errorf("parsing age recipient %q: %w", s, err)
 	}
@@ -68,7 +79,7 @@ func FromSSHPublicKey(authorizedKey []byte) (Recipient, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := convertBits(u, 8, 5, true)
+	data, err := convertBits(u, byteBits, wordBits, true)
 	if err != nil {
 		return "", err
 	}
@@ -96,10 +107,10 @@ func sshEd25519Blob(authorizedKey string) (blob, point []byte, err error) {
 }
 
 func sshString(b []byte) (value, rest []byte, err error) {
-	if len(b) < 4 {
+	if len(b) < sshLengthBytes {
 		return nil, nil, errors.New("truncated")
 	}
-	n, rest := int64(binary.BigEndian.Uint32(b)), b[4:]
+	n, rest := int64(binary.BigEndian.Uint32(b)), b[sshLengthBytes:]
 	if n > int64(len(rest)) {
 		return nil, nil, errors.New("truncated")
 	}
@@ -132,45 +143,46 @@ func reverse(b []byte) []byte {
 	return out
 }
 
-func polymod(values []byte) uint32 {
-	generator := [5]uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
-	chk := uint32(1)
-	for _, v := range values {
-		top := chk >> 25
-		chk = (chk&0x1ffffff)<<5 ^ uint32(v)
-		for i, g := range generator {
-			if (top>>i)&1 == 1 {
-				chk ^= g
-			}
+func polymodStep(chk uint32, v byte) uint32 {
+	top := chk >> 25
+	chk = (chk&0x1ffffff)<<wordBits ^ uint32(v)
+	for i, g := range bech32Generator {
+		if (top>>i)&1 == 1 {
+			chk ^= g
 		}
 	}
 	return chk
 }
 
-func hrpExpand(h string) []byte {
-	out := make([]byte, 0, 2*len(h)+1)
+func polymod(h string, data []byte, trailingZeros int) uint32 {
+	chk := uint32(1)
 	for i := range len(h) {
-		out = append(out, h[i]>>5)
+		chk = polymodStep(chk, h[i]>>wordBits)
 	}
-	out = append(out, 0)
+	chk = polymodStep(chk, 0)
 	for i := range len(h) {
-		out = append(out, h[i]&31)
+		chk = polymodStep(chk, h[i]&31)
 	}
-	return out
+	for _, v := range data {
+		chk = polymodStep(chk, v)
+	}
+	for range trailingZeros {
+		chk = polymodStep(chk, 0)
+	}
+	return chk
 }
 
 func bech32Encode(h string, data []byte) string {
-	values := append(hrpExpand(h), data...)
-	mod := polymod(append(values, 0, 0, 0, 0, 0, 0)) ^ 1
+	mod := polymod(h, data, checksumLen) ^ 1
 	var b strings.Builder
-	b.Grow(len(h) + 1 + len(data) + 6)
+	b.Grow(len(h) + 1 + len(data) + checksumLen)
 	b.WriteString(h)
-	b.WriteByte('1')
+	b.WriteByte(bech32Sep)
 	for _, d := range data {
 		b.WriteByte(bech32Charset[d])
 	}
-	for i := range 6 {
-		b.WriteByte(bech32Charset[(mod>>(5*(5-i)))&31])
+	for i := range checksumLen {
+		b.WriteByte(bech32Charset[(mod>>(wordBits*(checksumLen-1-i)))&31])
 	}
 	return b.String()
 }
@@ -180,23 +192,22 @@ func bech32Decode(s string) (string, []byte, error) {
 		return "", nil, errors.New("mixed case")
 	}
 	s = strings.ToLower(s)
-	sep := strings.LastIndexByte(s, '1')
-	if sep < 1 || sep+7 > len(s) {
+	sep := strings.LastIndexByte(s, bech32Sep)
+	if sep < 1 || sep+checksumLen+1 > len(s) {
 		return "", nil, errors.New("not bech32: missing separator or checksum")
 	}
 	h := s[:sep]
-	data := make([]byte, 0, len(s)-sep-1)
-	for i := sep + 1; i < len(s); i++ {
-		d, ok := bech32Values[s[i]]
-		if !ok {
-			return "", nil, fmt.Errorf("not bech32: invalid character %q", s[i])
+	data := make([]byte, len(s)-sep-1)
+	for i := range data {
+		c := s[sep+1+i]
+		if data[i] = bech32Values[c]; data[i] == notBech32 {
+			return "", nil, fmt.Errorf("not bech32: invalid character %q", c)
 		}
-		data = append(data, d)
 	}
-	if polymod(append(hrpExpand(h), data...)) != 1 {
+	if polymod(h, data, 0) != 1 {
 		return "", nil, errors.New("bad checksum")
 	}
-	return h, data[:len(data)-6], nil
+	return h, data[:len(data)-checksumLen], nil
 }
 
 func convertBits(data []byte, from, to uint, pad bool) ([]byte, error) {
