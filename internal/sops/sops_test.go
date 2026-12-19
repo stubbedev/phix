@@ -3,8 +3,10 @@ package sops
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -185,7 +187,7 @@ func TestValidateNames(t *testing.T) {
 
 func TestResolveSecret(t *testing.T) {
 	flake := t.TempDir()
-	secrets := filepath.Join(flake, "secrets")
+	secrets := filepath.Join(flake, SecretsDir)
 	for _, name := range []string{"token", "ssh.yaml", "aws.json", "aws.ini"} {
 		if err := os.MkdirAll(secrets, 0o755); err != nil {
 			t.Fatal(err)
@@ -214,31 +216,40 @@ func TestResolveSecret(t *testing.T) {
 const fakeSops = `#!/bin/sh
 for path; do :; done
 case " $* " in
-  *" updatekeys --yes --input-type binary "*) ;;
-  *) echo "updatekeys without binary input: $*" >&2; exit 1 ;;
+  *" --decrypt --input-type binary --output-type binary "*)
+    [ "$(basename "$path")" = broken ] && { echo "MAC mismatch" >&2; exit 1; }
+    sed 's/^enc://' "$path"; echo ;;
+  *" --encrypt --input-type binary --output-type binary --filename-override "*" /dev/stdin "*)
+    value=$(cat)
+    [ "$value" = fail ] && { echo "no recipients" >&2; exit 1; }
+    printf 'enc:%s' "$value" ;;
+  *" --rotate -i --input-type binary --output-type binary "*) printf '+rotated' >> "$path" ;;
+  *" updatekeys --yes --input-type binary "*)
+    [ "$(basename "$path")" = broken ] && exit 1
+    printf '+rewrapped' >> "$path" ;;
+  *" --input-type binary --output-type binary "*) printf '+edited' >> "$path" ;;
+  *) echo "unexpected sops call: $*" >&2; exit 1 ;;
 esac
-[ "$(basename "$path")" = broken ] && exit 1
-printf '+rewrapped' >> "$path"
 `
 
 func trustFixture(t *testing.T, secrets ...string) (Store, map[string][]byte) {
 	t.Helper()
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "sops"), []byte(fakeSops), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, command), []byte(fakeSops), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	flake := t.TempDir()
-	if err := os.Mkdir(filepath.Join(flake, "secrets"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(flake, SecretsDir), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	config, err := os.ReadFile(filepath.Join("testdata", "sops.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string][]byte{filepath.Join(flake, ".sops.yaml"): config}
+	files := map[string][]byte{filepath.Join(flake, ConfigFile): config}
 	for _, name := range secrets {
-		files[filepath.Join(flake, "secrets", name)] = []byte("ciphertext of " + name)
+		files[filepath.Join(flake, SecretsDir, name)] = []byte("ciphertext of " + name)
 	}
 	for path, data := range files {
 		if err := os.WriteFile(path, data, 0o644); err != nil {
@@ -284,6 +295,105 @@ func TestTrustFailureRestoresConfigAndSecrets(t *testing.T) {
 		}
 		if !bytes.Equal(after, before) {
 			t.Errorf("%s not restored: %q", path, after)
+		}
+	}
+}
+
+func TestSetThenDecrypt(t *testing.T) {
+	s, _ := trustFixture(t)
+	path := filepath.Join(s.secretsDir(), "token")
+	if err := s.Set(context.Background(), path, []byte("hunter2")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != secretPerm {
+		t.Fatalf("stat after Set = %v, %v", info, err)
+	}
+	got, err := s.Decrypt(context.Background(), "token")
+	if err != nil || string(got) != "hunter2" {
+		t.Fatalf("Decrypt = %q, %v", got, err)
+	}
+}
+
+func TestSetFailureKeepsTheOldSecret(t *testing.T) {
+	s, files := trustFixture(t, "token")
+	path := filepath.Join(s.secretsDir(), "token")
+	err := s.Set(context.Background(), path, []byte("fail"))
+	if err == nil || !strings.Contains(err.Error(), "no recipients") {
+		t.Fatalf("Set = %v, want the sops error", err)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(after, files[path]) {
+		t.Fatalf("failed Set changed the secret to %q", after)
+	}
+	if entries, _ := os.ReadDir(s.secretsDir()); len(entries) != 1 {
+		t.Fatalf("failed Set left files behind: %v", entries)
+	}
+}
+
+func TestDecryptErrors(t *testing.T) {
+	s, _ := trustFixture(t, "broken", "aws.ini", "aws.json")
+	cases := []struct {
+		name  string
+		check func(error) bool
+	}{
+		{"missing", func(err error) bool {
+			var missing *MissingSecretError
+			return errors.As(err, &missing) && err.Error() == SecretsDir+"/missing is missing"
+		}},
+		{"broken", func(err error) bool { return strings.Contains(err.Error(), "MAC mismatch") }},
+		{"aws", usage.Is},
+		{"../escape", usage.Is},
+	}
+	for _, c := range cases {
+		if _, err := s.Decrypt(context.Background(), c.name); err == nil || !c.check(err) {
+			t.Errorf("Decrypt(%q) = %v", c.name, err)
+		}
+	}
+}
+
+func TestEditAndRotateRunSopsInPlace(t *testing.T) {
+	s, files := trustFixture(t, "token")
+	path := filepath.Join(s.secretsDir(), "token")
+	if err := s.Edit(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rotate(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(files[path])+"+edited+rotated" {
+		t.Fatalf("secret = %q", after)
+	}
+	for _, bad := range []string{s.secretsDir(), filepath.Join(s.secretsDir(), "absent")} {
+		if err := s.Rotate(context.Background(), bad); err == nil {
+			t.Errorf("Rotate(%s) succeeded", bad)
+		}
+	}
+}
+
+func TestRecipientsFromSSHPublicKey(t *testing.T) {
+	const age = "age1q7qg72qkg7yhud8nf9g5tfc5ryg56cvwjdvyga48y4hgh5te79kqmrcwtg"
+	pub := filepath.Join(t.TempDir(), "id_ed25519.pub")
+	if err := os.WriteFile(pub, []byte(sshKey+" me@host\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := AgePubkey(pub)
+	if err != nil || got != age {
+		t.Fatalf("AgePubkey = %q, %v", got, err)
+	}
+	local, err := LocalRecipients(pub)
+	if err != nil || !slices.Equal(local, []agekey.Recipient{age, sshKey}) {
+		t.Fatalf("LocalRecipients = %q, %v", local, err)
+	}
+	notSSH := filepath.Join(t.TempDir(), "rsa.pub")
+	if err := os.WriteFile(notSSH, []byte("ssh-rsa AAAA x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(t.TempDir(), "absent.pub"), notSSH} {
+		if _, err := AgePubkey(path); err == nil {
+			t.Errorf("AgePubkey(%s) succeeded", path)
+		}
+		if _, err := LocalRecipients(path); err == nil {
+			t.Errorf("LocalRecipients(%s) succeeded", path)
 		}
 	}
 }

@@ -22,15 +22,30 @@ import (
 )
 
 const (
+	ConfigFile     = ".sops.yaml"
+	SecretsDir     = "secrets"
 	autoNameSuffix = 8
 	secretPerm     = 0o644
+	command        = "sops"
+	flagConfig     = "--config"
+	flagDecrypt    = "--decrypt"
+	flagEncrypt    = "--encrypt"
+	flagRotate     = "--rotate"
+	flagInPlace    = "-i"
+	flagInputType  = "--input-type"
+	flagOutputType = "--output-type"
+	flagFilename   = "--filename-override"
+	formatBinary   = "binary"
+	verbUpdateKeys = "updatekeys"
+	flagYes        = "--yes"
+	stdinPath      = "/dev/stdin"
 )
 
 var (
 	secretNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	trustNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-	binaryInput       = []string{"--input-type", "binary"}
-	binaryMode        = append(slices.Clone(binaryInput), "--output-type", "binary")
+	binaryInput       = []string{flagInputType, formatBinary}
+	binaryMode        = append(slices.Clone(binaryInput), flagOutputType, formatBinary)
 )
 
 type Store struct {
@@ -38,17 +53,23 @@ type Store struct {
 	Console ui.Console
 }
 
-func (s Store) configPath() string { return filepath.Join(s.Flake, ".sops.yaml") }
+func (s Store) configPath() string { return filepath.Join(s.Flake, ConfigFile) }
 
-func (s Store) secretsDir() string { return filepath.Join(s.Flake, "secrets") }
+func (s Store) secretsDir() string { return filepath.Join(s.Flake, SecretsDir) }
 
-func (s Store) sops(args ...string) proc.Cmd {
-	return s.Console.Cmd(append([]string{"sops", "--config", s.configPath()}, args...)...)
+func (s Store) sops(args ...[]string) proc.Cmd {
+	argv := []string{command, flagConfig, s.configPath()}
+	for _, a := range args {
+		argv = append(argv, a...)
+	}
+	return s.Console.Cmd(argv...)
 }
+
+func secretLabel(name string) string { return SecretsDir + "/" + name }
 
 func ValidateSecretName(name string) error {
 	if !secretNamePattern.MatchString(name) {
-		return usage.Errorf("secret name %q must match %s (a file directly under secrets/)", name, secretNamePattern)
+		return usage.Errorf("secret name %q must match %s (a file directly under %s/)", name, secretNamePattern, SecretsDir)
 	}
 	return nil
 }
@@ -98,7 +119,7 @@ type MissingSecretError struct {
 	Name string
 }
 
-func (e *MissingSecretError) Error() string { return "secrets/" + e.Name + " is missing" }
+func (e *MissingSecretError) Error() string { return secretLabel(e.Name) + " is missing" }
 
 func (s Store) Decrypt(ctx context.Context, name string) ([]byte, error) {
 	path, err := s.ResolveSecret(name)
@@ -108,21 +129,21 @@ func (s Store) Decrypt(ctx context.Context, name string) ([]byte, error) {
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return nil, &MissingSecretError{Name: name}
 	} else if err != nil {
-		return nil, fmt.Errorf("decrypting secrets/%s: %w", name, err)
+		return nil, fmt.Errorf("decrypting %s: %w", secretLabel(name), err)
 	}
-	out, err := proc.OutputQuiet(ctx, s.sops(append([]string{"--decrypt"}, append(slices.Clone(binaryMode), path)...)...))
+	out, err := proc.OutputQuiet(ctx, s.sops([]string{flagDecrypt}, binaryMode, []string{path}))
 	if err != nil {
-		return nil, fmt.Errorf("decrypting secrets/%s: %w", name, err)
+		return nil, fmt.Errorf("decrypting %s: %w", secretLabel(name), err)
 	}
 	return bytes.TrimRight(out, "\n"), nil
 }
 
 func (s Store) Edit(ctx context.Context, path string) error {
-	return proc.Run(ctx, s.sops(append(slices.Clone(binaryMode), path)...))
+	return proc.Run(ctx, s.sops(binaryMode, []string{path}))
 }
 
 func (s Store) Set(ctx context.Context, path string, value []byte) error {
-	cmd := s.sops(append([]string{"--encrypt"}, append(slices.Clone(binaryMode), "--filename-override", path, "/dev/stdin")...)...)
+	cmd := s.sops([]string{flagEncrypt}, binaryMode, []string{flagFilename, path, stdinPath})
 	cmd.Stdin = bytes.NewReader(value)
 	return atomicfile.Replace(path, secretPerm, func(w io.Writer) error {
 		cmd.Stdout = w
@@ -141,7 +162,7 @@ func (s Store) Rotate(ctx context.Context, path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("rotating %s: not a regular file", path)
 	}
-	return s.Console.RunIndented(ctx, s.sops(append([]string{"--rotate", "-i"}, append(slices.Clone(binaryMode), path)...)...), sopsFormat)
+	return s.Console.RunIndented(ctx, s.sops([]string{flagRotate, flagInPlace}, binaryMode, []string{path}), sopsFormat)
 }
 
 func ParsePipedValue(data []byte) ([]byte, error) {
@@ -260,28 +281,28 @@ func (s Store) Trust(ctx context.Context, req TrustRequest) error {
 		return fmt.Errorf("trust: adding %s to %s: %w", req.Recipient, s.configPath(), err)
 	}
 	if !added {
-		s.Console.Out().Done("%s already present in .sops.yaml, nothing to do", req.Recipient)
+		s.Console.Out().Done("%s already present in %s, nothing to do", req.Recipient, ConfigFile)
 		return nil
 	}
 	if err := atomicfile.WriteKeepingMode(s.configPath(), updated); err != nil {
 		return fmt.Errorf("trust: %w", err)
 	}
 	out := s.Console.Out()
-	out.Done("Added %s → %s to .sops.yaml", out.Style.Paint(req.Name, ui.Bold), req.Recipient)
+	out.Done("Added %s → %s to %s", out.Style.Paint(req.Name, ui.Bold), req.Recipient, ConfigFile)
 
 	if err := s.rewrap(ctx, saved[1:]); err != nil {
 		if restoreErr := restore(saved); restoreErr != nil {
 			return fmt.Errorf("trust: %w; rolling back also failed: %w", err, restoreErr)
 		}
-		s.Console.Log().Warn("trust: rolled back .sops.yaml and secrets/")
+		s.Console.Log().Warn("trust: rolled back %s and %s/", ConfigFile, SecretsDir)
 		return fmt.Errorf("trust: %w", err)
 	}
 
 	out.Done("Trusted %s across %d secret file(s)", out.Style.Paint(req.Name, ui.Bold), len(names))
-	command := func(format string, args ...any) string { return out.Style.Paint(fmt.Sprintf(format, args...), ui.Cyan) }
-	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Review:", ui.Bold), command("git -C %q diff -- .sops.yaml secrets/", s.Flake))
-	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Commit:", ui.Bold), command("git -C %q add .sops.yaml secrets/ && \\", s.Flake))
-	fmt.Fprintf(out.W, "           %s\n", command("git -C %q commit -m \"trust: add %s age recipient\"", s.Flake, req.Name))
+	shell := func(format string, args ...any) string { return out.Style.Paint(fmt.Sprintf(format, args...), ui.Cyan) }
+	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Review:", ui.Bold), shell("git -C %q diff -- %s %s/", s.Flake, ConfigFile, SecretsDir))
+	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Commit:", ui.Bold), shell("git -C %q add %s %s/ && \\", s.Flake, ConfigFile, SecretsDir))
+	fmt.Fprintf(out.W, "           %s\n", shell("git -C %q commit -m \"trust: add %s age recipient\"", s.Flake, req.Name))
 	return nil
 }
 
@@ -315,7 +336,7 @@ func restore(saved []savedFile) error {
 func (s Store) rewrap(ctx context.Context, secrets []savedFile) error {
 	for _, f := range secrets {
 		s.Console.Out().Step("Re-wrapping %s", filepath.Base(f.path))
-		if err := s.Console.RunIndented(ctx, s.sops(append([]string{"updatekeys", "--yes"}, append(slices.Clone(binaryInput), f.path)...)...), sopsFormat); err != nil {
+		if err := s.Console.RunIndented(ctx, s.sops([]string{verbUpdateKeys, flagYes}, binaryInput, []string{f.path}), sopsFormat); err != nil {
 			return fmt.Errorf("re-wrapping %s: %w", filepath.Base(f.path), err)
 		}
 	}

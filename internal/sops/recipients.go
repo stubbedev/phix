@@ -2,18 +2,23 @@ package sops
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 
 	"go.yaml.in/yaml/v3"
 )
 
-const yamlIndent = 2
+const (
+	yamlIndent    = 2
+	yamlStringTag = "!!str"
+	keyRules      = "creation_rules"
+	keyKeyGroups  = "key_groups"
+	keyAge        = "age"
+)
 
 func AddRecipient(doc []byte, pubkey, name string) ([]byte, bool, error) {
 	var root yaml.Node
 	if err := yaml.Unmarshal(doc, &root); err != nil {
-		return nil, false, fmt.Errorf("parsing .sops.yaml: %w", err)
+		return nil, false, fmt.Errorf("parsing %s: %w", ConfigFile, err)
 	}
 	lists, err := ageLists(&root)
 	if err != nil {
@@ -30,7 +35,7 @@ func AddRecipient(doc []byte, pubkey, name string) ([]byte, bool, error) {
 		list.Style &^= yaml.FlowStyle
 		list.Content = append(list.Content, &yaml.Node{
 			Kind:        yaml.ScalarNode,
-			Tag:         "!!str",
+			Tag:         yamlStringTag,
 			Value:       pubkey,
 			LineComment: name,
 		})
@@ -39,44 +44,44 @@ func AddRecipient(doc []byte, pubkey, name string) ([]byte, bool, error) {
 	enc := yaml.NewEncoder(&out)
 	enc.SetIndent(yamlIndent)
 	if err := enc.Encode(&root); err != nil {
-		return nil, false, fmt.Errorf("encoding .sops.yaml: %w", err)
+		return nil, false, fmt.Errorf("encoding %s: %w", ConfigFile, err)
 	}
 	if err := enc.Close(); err != nil {
-		return nil, false, fmt.Errorf("encoding .sops.yaml: %w", err)
+		return nil, false, fmt.Errorf("encoding %s: %w", ConfigFile, err)
 	}
 	return out.Bytes(), true, nil
 }
 
 func ageLists(root *yaml.Node) ([]*yaml.Node, error) {
 	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
-		return nil, errors.New(".sops.yaml is not a single YAML document")
+		return nil, fmt.Errorf("%s is not a single YAML document", ConfigFile)
 	}
-	rules := mappingValue(root.Content[0], "creation_rules")
+	rules := mappingValue(root.Content[0], keyRules)
 	if rules == nil || rules.Kind != yaml.SequenceNode {
-		return nil, errors.New(".sops.yaml has no creation_rules list")
+		return nil, fmt.Errorf("%s has no %s list", ConfigFile, keyRules)
 	}
 	var lists []*yaml.Node
 	for _, rule := range rules.Content {
-		groups := mappingValue(rule, "key_groups")
+		groups := mappingValue(rule, keyKeyGroups)
 		if groups == nil {
 			continue
 		}
 		if groups.Kind != yaml.SequenceNode {
-			return nil, errors.New(".sops.yaml: key_groups is not a list")
+			return nil, fmt.Errorf("%s: %s is not a list", ConfigFile, keyKeyGroups)
 		}
 		for _, group := range groups.Content {
-			age := mappingValue(group, "age")
+			age := mappingValue(group, keyAge)
 			if age == nil {
 				continue
 			}
 			if age.Kind != yaml.SequenceNode {
-				return nil, errors.New(".sops.yaml: a key group's age entry is not a list")
+				return nil, fmt.Errorf("%s: a key group's %s entry is not a list", ConfigFile, keyAge)
 			}
 			lists = append(lists, age)
 		}
 	}
 	if len(lists) == 0 {
-		return nil, errors.New(".sops.yaml has no creation_rules[].key_groups[].age list")
+		return nil, fmt.Errorf("%s has no %s[].%s[].%s list", ConfigFile, keyRules, keyKeyGroups, keyAge)
 	}
 	return lists, nil
 }
