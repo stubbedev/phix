@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stubbedev/phix/internal/storepath"
 	"github.com/stubbedev/phix/internal/ui"
 )
 
@@ -185,7 +186,7 @@ func TestLiveFrameDrawsWhileStreaming(t *testing.T) {
 		t.Fatal(err)
 	}
 	ic := ui.Unicode
-	out.waitFor(t, "├─ "+ic.Download+ic.Gap+"sl-5.05")
+	out.waitFor(t, treeTee+ic.Download+ic.Gap+"sl-5.05")
 	if _, err := io.WriteString(feed, strings.Join(lines[split:], "")); err != nil {
 		t.Fatal(err)
 	}
@@ -206,9 +207,9 @@ func TestLiveFailure(t *testing.T) {
 	out := render(t, "fail.jsonl", Config{Width: 80, Height: 20})
 	ic := ui.Unicode
 	want := ic.With(ic.Failed, "1 failed build(s) after 0s") + ui.ClearLine + "\n" +
-		"╰─ " + ic.With(ic.Failed, "hm-fail-1794938919") + ": builder failed with exit code 3" + ui.ClearLine + "\n" +
-		"   │ about to fail" + ui.ClearLine + "\n" +
-		"   full log: nix log /nix/store/difkgyrh68ns4bwylg87b52621cjvg5j-hm-fail-1794938919.drv" + ui.ClearLine + "\n"
+		treeElbow + ic.With(ic.Failed, "hm-fail-1794938919") + ": builder failed with exit code 3" + ui.ClearLine + "\n" +
+		treeSpace + logRail + "about to fail" + ui.ClearLine + "\n" +
+		treeSpace + fullLogLabel + nixLogCommand + storepath.Dir + "difkgyrh68ns4bwylg87b52621cjvg5j-hm-fail-1794938919.drv" + ui.ClearLine + "\n"
 	if !strings.Contains(out, want) {
 		t.Fatalf("failure not grouped:\n%s\nwant:\n%s", out, want)
 	}
@@ -229,10 +230,10 @@ func TestCancelledBuildsAreCountedNotReported(t *testing.T) {
 	ic := ui.Unicode
 	want := []string{
 		ic.With(ic.Failed, "1 failed build(s), 1 cancelled after 0s"),
-		"╰─ " + ic.With(ic.Failed, "leaf") + ": builder failed with exit code 1",
-		"   │ one",
-		"   │ two",
-		"   full log: nix log " + drvPath("leaf"),
+		treeElbow + ic.With(ic.Failed, "leaf") + ": builder failed with exit code 1",
+		treeSpace + logRail + "one",
+		treeSpace + logRail + "two",
+		treeSpace + fullLogLabel + nixLogCommand + drvPath("leaf"),
 	}
 	if got := r.state.Summary(ui.Style{}, epoch); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("summary:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -240,7 +241,7 @@ func TestCancelledBuildsAreCountedNotReported(t *testing.T) {
 }
 
 func drvPath(name string) string {
-	return "/nix/store/" + strings.Repeat("a", 32) + "-" + name + ".drv"
+	return storepath.Dir + strings.Repeat("a", 32) + "-" + name + storepath.DrvSuffix
 }
 
 type replay struct {
@@ -284,12 +285,12 @@ func TestTree(t *testing.T) {
 	r.now = epoch.Add(65 * time.Second)
 	ic := ui.Unicode
 	want := []string{
-		"├─ " + ic.Planned + ic.Gap + "system",
-		"│  ├─ " + ic.Running + ic.Gap + "kernel  " + ic.With(ic.Clock, "1m5s"),
-		"│  ╰─ " + ic.Planned + ic.Gap + "etc",
-		"│     ╰─ " + ic.Running + ic.Gap + "unit  buildPhase  " + ic.With(ic.Clock, "1m5s"),
-		"┝━━━ Builds",
-		"┕━ " + ic.Summary + ic.Gap + ic.With(ic.Running, "2") + " " + ic.With(ic.Done, "0") + " " + ic.With(ic.Planned, "2") + " │ " + ic.With(ic.Clock, "1m5s"),
+		treeTee + ic.Planned + ic.Gap + "system",
+		treePipe + treeTee + ic.Running + ic.Gap + "kernel  " + ic.With(ic.Clock, "1m5s"),
+		treePipe + treeElbow + ic.Planned + ic.Gap + "etc",
+		treePipe + treeSpace + treeElbow + ic.Running + ic.Gap + "unit  buildPhase  " + ic.With(ic.Clock, "1m5s"),
+		headerCorner.joined + buildsHeader,
+		legendCorner.joined + ic.Summary + ic.Gap + ic.With(ic.Running, "2") + " " + ic.With(ic.Done, "0") + " " + ic.With(ic.Planned, "2") + columnSep + ic.With(ic.Clock, "1m5s"),
 	}
 	got := r.state.Frame(View{Width: 200, Height: 40}, r.now)
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -297,11 +298,11 @@ func TestTree(t *testing.T) {
 	}
 
 	flat := r.state.Frame(View{Width: 200, Height: 5}, r.now)
-	if len(flat) != 4 || !strings.HasPrefix(flat[0], "├─ "+ic.Running) || !strings.Contains(flat[0], "kernel") || !strings.Contains(flat[1], "unit") {
+	if len(flat) != 4 || !strings.HasPrefix(flat[0], treeTee+ic.Running) || !strings.Contains(flat[0], "kernel") || !strings.Contains(flat[1], "unit") {
 		t.Fatalf("frame does not flatten into 5 rows:\n%s", strings.Join(flat, "\n"))
 	}
 	cut := r.state.Frame(View{Width: 200, Height: 4}, r.now)
-	if len(cut) != 3 || cut[0] != "├─ … and 2 more" {
+	if len(cut) != 3 || cut[0] != treeTee+more(andMoreRows, 2) {
 		t.Fatalf("frame does not cut down to 4 rows:\n%s", strings.Join(cut, "\n"))
 	}
 
@@ -329,10 +330,10 @@ func TestWaitingChainsCollapse(t *testing.T) {
 	r.apply(`@nix {"action":"start","id":1,"level":3,"type":105,"text":"","fields":["` + drvPath("leaf") + `","",1,1]}`)
 	ic := ui.Unicode
 	want := []string{
-		"├─ " + ic.Planned + ic.Gap + "system",
-		"│  ├─ … 4 more",
-		"│  ╰─ " + ic.Planned + ic.Gap + "path",
-		"│     ╰─ " + ic.Running + ic.Gap + "leaf  " + ic.With(ic.Clock, "0s"),
+		treeTee + ic.Planned + ic.Gap + "system",
+		treePipe + treeTee + more("", 4),
+		treePipe + treeElbow + ic.Planned + ic.Gap + "path",
+		treePipe + treeSpace + treeElbow + ic.Running + ic.Gap + "leaf  " + ic.With(ic.Clock, "0s"),
 	}
 	got := r.state.Frame(View{Width: 200, Height: 40}, r.now)
 	if len(got) < len(want) || strings.Join(got[:len(want)], "\n") != strings.Join(want, "\n") {
@@ -441,7 +442,7 @@ func TestScreenRows(t *testing.T) {
 func TestFrameBeforeAnyEvent(t *testing.T) {
 	s := NewState(Options{Live: true}, epoch)
 	got := s.Frame(View{Width: 80, Height: 20}, epoch.Add(3*time.Second))
-	if want := "╺━ " + ui.Unicode.With(ui.Unicode.Clock, "3s"); len(got) != 1 || got[0] != want {
+	if want := legendCorner.alone + ui.Unicode.With(ui.Unicode.Clock, "3s"); len(got) != 1 || got[0] != want {
 		t.Fatalf("frame while evaluating = %q, want %q", got, want)
 	}
 	if lines := s.Summary(ui.Style{}, epoch); lines != nil {
@@ -483,7 +484,7 @@ func TestUnreadableDerivationIsReported(t *testing.T) {
 	var out bytes.Buffer
 	cfg := Config{Inputs: ReadInputDrvs}
 	in := `@nix {"action":"msg","level":3,"msg":"this derivation will be built:"}` + "\n" +
-		`@nix {"action":"msg","level":3,"msg":"  /nix/store/` + strings.Repeat("z", 32) + `-missing.drv"}` + "\n"
+		`@nix {"action":"msg","level":3,"msg":"  ` + storepath.Dir + strings.Repeat("z", 32) + `-missing.drv"}` + "\n"
 	if err := NewRenderer(&out, cfg).Consume(strings.NewReader(in)); err == nil || !strings.Contains(err.Error(), "missing.drv") {
 		t.Fatalf("Consume err = %v", err)
 	}
@@ -492,8 +493,8 @@ func TestUnreadableDerivationIsReported(t *testing.T) {
 func TestDownloadProgress(t *testing.T) {
 	const mib = 1 << 20
 	n := func(v int) string { return strconv.Itoa(v) }
-	hello := "/nix/store/" + strings.Repeat("b", 32) + "-hello-2.12"
-	tools := "/nix/store/" + strings.Repeat("c", 32) + "-tools-1.0"
+	hello := storepath.Dir + strings.Repeat("b", 32) + "-hello-2.12"
+	tools := storepath.Dir + strings.Repeat("c", 32) + "-tools-1.0"
 	r := &replay{t: t, now: epoch, state: NewState(Options{Live: true}, epoch)}
 	r.apply(
 		`@nix {"action":"start","id":1,"level":0,"type":102,"text":""}`,
@@ -515,10 +516,10 @@ func TestDownloadProgress(t *testing.T) {
 	}
 	ic := ui.Unicode
 	want := []string{
-		"├─ " + ic.Download + ic.Gap + "hello-2.12  " + strings.Repeat("━", 10) + strings.Repeat("─", 10) + "  30.0 / 60.0 MiB  10.00 MiB/s  cache.nixos.org",
-		"┝━ " + ic.Download + ic.Gap + strings.Repeat("━", 6) + strings.Repeat("─", 14) + "  30.0 / 100.0 MiB  10.00 MiB/s  ETA 7s",
-		"┝━━━ Downloads",
-		"┕━ " + ic.Summary + ic.Gap + ic.With(ic.Download, "1") + " " + ic.With(ic.Done, "0") + " " + ic.With(ic.Planned, "1") + " 30.00 MiB │ " + ic.With(ic.Clock, "3s"),
+		treeTee + ic.Download + ic.Gap + "hello-2.12  " + strings.Repeat(barDone, 10) + strings.Repeat(barTodo, 10) + "  30.0 / 60.0 MiB  10.00 MiB/s  cache.nixos.org",
+		downloadCorner.joined + ic.Download + ic.Gap + strings.Repeat(barDone, 6) + strings.Repeat(barTodo, 14) + "  30.0 / 100.0 MiB  10.00 MiB/s  ETA 7s",
+		headerCorner.joined + downloadsHeader,
+		legendCorner.joined + ic.Summary + ic.Gap + ic.With(ic.Download, "1") + " " + ic.With(ic.Done, "0") + " " + ic.With(ic.Planned, "1") + " 30.00 MiB" + columnSep + ic.With(ic.Clock, "3s"),
 	}
 	if got := r.state.Frame(View{Width: 200, Height: 20}, r.now); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("frame:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -530,7 +531,7 @@ func TestDownloadProgress(t *testing.T) {
 		`@nix {"action":"result","id":10,"type":105,"fields":[`+n(50*mib)+`,`+n(200*mib)+`,0,0]}`,
 	)
 	unpacking := r.state.Frame(View{Width: 200, Height: 20}, r.now)
-	if want := "hello-2.12  " + strings.Repeat("━", 5) + strings.Repeat("─", 15) + "  unpacking 50.0 / 200.0 MiB  cache.nixos.org"; !strings.HasSuffix(unpacking[0], want) {
+	if want := "hello-2.12  " + strings.Repeat(barDone, 5) + strings.Repeat(barTodo, 15) + "  unpacking 50.0 / 200.0 MiB  cache.nixos.org"; !strings.HasSuffix(unpacking[0], want) {
 		t.Fatalf("unpacking row = %q, want suffix %q", unpacking[0], want)
 	}
 	if got := r.state.Downloads().Done; got != 60*mib {
@@ -538,7 +539,7 @@ func TestDownloadProgress(t *testing.T) {
 	}
 
 	stalled := r.state.Frame(View{Width: 200, Height: 20}, r.now.Add(rateWindow))
-	if strings.Contains(stalled[1], "/s") || strings.Contains(stalled[1], "ETA") {
+	if strings.Contains(stalled[1], perSecond) || strings.Contains(stalled[1], etaLabel) {
 		t.Fatalf("stalled download still shows a rate: %q", stalled[1])
 	}
 
@@ -552,7 +553,7 @@ func TestDownloadProgress(t *testing.T) {
 		`@nix {"action":"result","id":2,"type":105,"fields":[2,2,0,0]}`,
 	)
 	done := r.state.Frame(View{Width: 200, Height: 20}, r.now)
-	if len(done) != 2 || strings.Contains(done[0], "ETA") {
+	if len(done) != 2 || strings.Contains(done[0], etaLabel) {
 		t.Fatalf("download row outlives the downloads:\n%s", strings.Join(done, "\n"))
 	}
 	summary := r.state.Summary(ui.Style{}, r.now)
@@ -569,7 +570,7 @@ func TestPhaseLabel(t *testing.T) {
 		return frame[len(frame)-1]
 	}
 	r.apply(`@nix {"action":"start","id":1,"level":4,"type":0,"text":"evaluating derivation 'flake:x#y'"}`)
-	if got, want := legend(), "╺━ evaluating │ "+ic.With(ic.Clock, "0s"); got != want {
+	if got, want := legend(), legendCorner.alone+PhaseEvaluating.String()+columnSep+ic.With(ic.Clock, "0s"); got != want {
 		t.Fatalf("legend while evaluating = %q, want %q", got, want)
 	}
 	r.apply(`@nix {"action":"start","id":2,"level":6,"type":0,"text":"querying info about missing paths"}`)
@@ -581,7 +582,7 @@ func TestPhaseLabel(t *testing.T) {
 		t.Fatalf("legend while querying = %q", got)
 	}
 	r.apply(`@nix {"action":"stop","id":2}`)
-	if got, want := legend(), "╺━ "+ic.With(ic.Clock, "0s"); got != want {
+	if got, want := legend(), legendCorner.alone+ic.With(ic.Clock, "0s"); got != want {
 		t.Fatalf("legend after evaluation = %q, want %q", got, want)
 	}
 }
@@ -603,7 +604,7 @@ func TestThroughputSamplesAreBounded(t *testing.T) {
 func TestStreamedDownloadIsEstimatedFromUnpack(t *testing.T) {
 	const mib = 1 << 20
 	n := func(v int) string { return strconv.Itoa(v) }
-	path := "/nix/store/" + strings.Repeat("d", 32) + "-fortune-mod-3.26.0"
+	path := storepath.Dir + strings.Repeat("d", 32) + "-fortune-mod-3.26.0"
 	r := &replay{t: t, now: epoch, state: NewState(Options{Live: true}, epoch)}
 	r.apply(
 		`@nix {"action":"start","id":10,"level":3,"type":100,"text":"","fields":["`+path+`","https://cache.nixos.org","local"]}`,

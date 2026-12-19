@@ -24,10 +24,41 @@ type View struct {
 	Height int
 }
 
-type footerLine struct {
+const (
+	treeTee         = "├─ "
+	treeElbow       = "╰─ "
+	treePipe        = "│  "
+	treeSpace       = "   "
+	logRail         = "│ "
+	columnSep       = " │ "
+	fieldGap        = "  "
+	barDone         = "━"
+	barTodo         = "─"
+	perSecond       = "/s"
+	etaLabel        = "ETA "
+	unpackingLabel  = "unpacking "
+	fullLogLabel    = "full log: "
+	nixLogCommand   = "nix log "
+	buildsHeader    = "Builds"
+	downloadsHeader = "Downloads"
+	moreRows        = " more"
+	andMoreRows     = " and"
+)
+
+type footerCorner struct {
 	joined string
 	alone  string
-	body   string
+}
+
+var (
+	downloadCorner = footerCorner{joined: "┝━ ", alone: "┍━ "}
+	headerCorner   = footerCorner{joined: "┝━━━ ", alone: "┍━━━ "}
+	legendCorner   = footerCorner{joined: "┕━ ", alone: "╺━ "}
+)
+
+type footerLine struct {
+	footerCorner
+	body string
 }
 
 func (s *State) Frame(v View, now time.Time) []string {
@@ -94,9 +125,9 @@ func failureReport(st ui.Style, failed []*Derivation) []string {
 	ic := st.Icons()
 	var lines []string
 	for i, d := range failed {
-		corner, indent := "├─ ", "│  "
+		corner, indent := treeTee, treePipe
 		if i == len(failed)-1 {
-			corner, indent = "╰─ ", "   "
+			corner, indent = treeElbow, treeSpace
 		}
 		head := st.Paint(ic.With(ic.Failed, d.Name), ui.Bold, ui.Red)
 		if d.Failure.Reason != "" {
@@ -104,9 +135,9 @@ func failureReport(st ui.Style, failed []*Derivation) []string {
 		}
 		lines = append(lines, st.Paint(corner, ui.Gray)+head)
 		for _, log := range d.Failure.Log {
-			lines = append(lines, st.Paint(indent+"│ ", ui.Gray)+st.Paint(log, ui.Faint))
+			lines = append(lines, st.Paint(indent+logRail, ui.Gray)+st.Paint(log, ui.Faint))
 		}
-		lines = append(lines, st.Paint(indent, ui.Gray)+st.Paint("full log: ", ui.Faint)+st.Paint("nix log "+d.Path, ui.Cyan))
+		lines = append(lines, st.Paint(indent, ui.Gray)+st.Paint(fullLogLabel, ui.Faint)+st.Paint(nixLogCommand+d.Path, ui.Cyan))
 	}
 	return lines
 }
@@ -135,15 +166,15 @@ func connectors(st ui.Style, b branch) string {
 	var out strings.Builder
 	for depth, more := range b.ancestors {
 		if more || depth == 0 {
-			out.WriteString("│  ")
+			out.WriteString(treePipe)
 			continue
 		}
-		out.WriteString("   ")
+		out.WriteString(treeSpace)
 	}
 	if !b.last || len(b.ancestors) == 0 {
-		out.WriteString("├─ ")
+		out.WriteString(treeTee)
 	} else {
-		out.WriteString("╰─ ")
+		out.WriteString(treeElbow)
 	}
 	return st.Paint(out.String(), ui.Gray)
 }
@@ -156,7 +187,7 @@ func (s *State) tree(st ui.Style, now time.Time) []string {
 		rows = append(rows, connectors(st, b)+s.drvRow(st, s.drvs[path], now))
 		kids := children[path]
 		if chain := s.waitingChain(kids, children); len(chain) > minCollapsedChain {
-			rows = append(rows, connectors(st, b.child(false))+st.Paint(fmt.Sprintf("… %d more", len(chain)-1), ui.Gray))
+			rows = append(rows, connectors(st, b.child(false))+st.Paint(more("", len(chain)-1), ui.Gray))
 			kids = chain[len(chain)-1:]
 		}
 		for i, kid := range kids {
@@ -191,7 +222,7 @@ func (s *State) fitRows(st ui.Style, now time.Time, budget int) []string {
 		return rows
 	}
 	hidden := len(rows) - budget + 1
-	return append(rows[:budget-1], connectors(st, branch{})+st.Paint(fmt.Sprintf("… and %d more", hidden), ui.Gray))
+	return append(rows[:budget-1], connectors(st, branch{})+st.Paint(more(andMoreRows, hidden), ui.Gray))
 }
 
 func (s *State) active() []*Derivation {
@@ -297,13 +328,13 @@ func (s *State) drvRow(st ui.Style, d *Derivation, now time.Time) string {
 	case Running:
 		row := st.Paint(ic.Running+ic.Gap, ui.Yellow) + d.Name
 		if d.Phase != "" {
-			row += "  " + st.Paint(d.Phase, ui.Gray)
+			row += fieldGap + st.Paint(d.Phase, ui.Gray)
 		}
 		timer := ui.Duration(now.Sub(d.Start))
 		if d.Estimate > 0 {
 			timer += " / " + ui.Duration(d.Estimate)
 		}
-		return row + "  " + st.Paint(ic.With(ic.Clock, timer), ui.Gray)
+		return row + fieldGap + st.Paint(ic.With(ic.Clock, timer), ui.Gray)
 	case Failed:
 		return st.Paint(ic.With(ic.Failed, d.Name), ui.Red)
 	}
@@ -326,37 +357,45 @@ func (s *State) transferRows(st ui.Style, now time.Time) []string {
 	for i, t := range transfers {
 		row := connectors(st, branch{}) + st.Paint(ic.Download+ic.Gap, ui.Cyan) + ui.PadRight(t.Name, nameWidth)
 		if progress := transferProgress(st, t, now); progress != "" {
-			row += "  " + progress
+			row += fieldGap + progress
 		}
-		rows[i] = row + "  " + st.Paint(t.Substituter, ui.Faint)
+		rows[i] = row + fieldGap + st.Paint(t.Substituter, ui.Faint)
 	}
 	return rows
 }
 
 func transferProgress(st ui.Style, t *Transfer, now time.Time) string {
 	if t.Unpacking() {
-		return bar(st, t.Unpack.Done, t.Unpack.Expected, ui.Blue) + "  " + st.Paint("unpacking "+ui.ByteProgress(t.Unpack.Done, t.Unpack.Expected), ui.Gray)
+		return bar(st, t.Unpack.Done, t.Unpack.Expected, ui.Blue) + fieldGap + st.Paint(unpackingLabel+ui.ByteProgress(t.Unpack.Done, t.Unpack.Expected), ui.Gray)
 	}
 	if t.Download.Expected <= 0 {
 		return ""
 	}
 	done := t.Downloaded()
-	out := bar(st, done, t.Download.Expected, ui.Cyan) + "  " + st.Paint(ui.ByteProgress(done, t.Download.Expected), ui.Gray)
+	out := bar(st, done, t.Download.Expected, ui.Cyan) + fieldGap + st.Paint(ui.ByteProgress(done, t.Download.Expected), ui.Gray)
 	if elapsed := now.Sub(t.Start); elapsed >= time.Second {
-		out += "  " + st.Paint(ui.Bytes(int64(float64(done)/elapsed.Seconds()))+"/s", ui.Cyan)
+		out += fieldGap + rate(st, int64(float64(done)/elapsed.Seconds()))
 	}
 	return out
 }
 
 func bar(st ui.Style, done, total int64, color ui.Attr) string {
 	filled := int(min(done, total) * barWidth / total)
-	return st.Paint(strings.Repeat("━", filled), color) + st.Paint(strings.Repeat("─", barWidth-filled), ui.Gray)
+	return st.Paint(strings.Repeat(barDone, filled), color) + st.Paint(strings.Repeat(barTodo, barWidth-filled), ui.Gray)
+}
+
+func rate(st ui.Style, bytesPerSecond int64) string {
+	return st.Paint(ui.Bytes(bytesPerSecond)+perSecond, ui.Cyan)
+}
+
+func more(qualifier string, n int) string {
+	return ui.Ellipsis + qualifier + " " + strconv.Itoa(n) + moreRows
 }
 
 func (s *State) footer(st ui.Style, now time.Time) []footerLine {
 	var lines []footerLine
 	if row, ok := s.downloadRow(st, now); ok {
-		lines = append(lines, footerLine{joined: "┝━ ", alone: "┍━ ", body: row})
+		lines = append(lines, footerLine{footerCorner: downloadCorner, body: row})
 	}
 	ic := st.Icons()
 	clock := st.Paint(ic.With(ic.Clock, ui.Duration(now.Sub(s.started))), ui.Gray)
@@ -365,10 +404,10 @@ func (s *State) footer(st ui.Style, now time.Time) []footerLine {
 		trailer = append(trailer, st.Paint(phase.String(), ui.Magenta, ui.Italic))
 	}
 	trailer = append(trailer, clock)
-	sep := st.Paint(" │ ", ui.Gray)
+	sep := st.Paint(columnSep, ui.Gray)
 	columns := s.columns(st)
 	if len(columns) == 0 {
-		return append(lines, footerLine{joined: "┕━ ", alone: "╺━ ", body: strings.Join(trailer, sep)})
+		return append(lines, footerLine{footerCorner: legendCorner, body: strings.Join(trailer, sep)})
 	}
 	headers := make([]string, len(columns))
 	cells := make([]string, len(columns))
@@ -381,8 +420,8 @@ func (s *State) footer(st ui.Style, now time.Time) []footerLine {
 		cells[i] = ui.PadRight(c.cell, width)
 	}
 	return append(lines,
-		footerLine{joined: "┝━━━ ", alone: "┍━━━ ", body: strings.Join(headers, sep)},
-		footerLine{joined: "┕━ ", alone: "╺━ ", body: st.Paint(ic.Summary+ic.Gap, ui.Bold) + strings.Join(append(cells, trailer...), sep)},
+		footerLine{footerCorner: headerCorner, body: strings.Join(headers, sep)},
+		footerLine{footerCorner: legendCorner, body: st.Paint(ic.Summary+ic.Gap, ui.Bold) + strings.Join(append(cells, trailer...), sep)},
 	)
 }
 
@@ -403,7 +442,7 @@ func (s *State) columns(st ui.Style) []column {
 			cell = append(cell, count(ic.Failed, b.Failed, ui.Red))
 		}
 		cell = append(cell, count(ic.Planned, b.Planned, ui.Blue))
-		out = append(out, column{header: "Builds", cell: strings.Join(cell, " ")})
+		out = append(out, column{header: buildsHeader, cell: strings.Join(cell, " ")})
 	}
 	if c := s.Copies; c.Expected > 0 {
 		cell := []string{count(ic.Download, c.Running, ui.Yellow), count(ic.Done, c.Done, ui.Green)}
@@ -414,7 +453,7 @@ func (s *State) columns(st ui.Style) []column {
 		if fetched := s.Downloads(); fetched.Done > 0 {
 			cell = append(cell, st.Paint(ui.Bytes(fetched.Done), ui.Cyan))
 		}
-		out = append(out, column{header: "Downloads", cell: strings.Join(cell, " ")})
+		out = append(out, column{header: downloadsHeader, cell: strings.Join(cell, " ")})
 	}
 	return out
 }
@@ -425,14 +464,14 @@ func (s *State) downloadRow(st ui.Style, now time.Time) (string, bool) {
 		return "", false
 	}
 	ic := st.Icons()
-	row := st.Paint(ic.Download+ic.Gap, ui.Cyan) + bar(st, d.Done, d.Expected, ui.Cyan) + "  " + st.Paint(ui.ByteProgress(d.Done, d.Expected), ui.Gray)
-	rate := s.rate.perSecond(now)
-	if rate <= 0 {
+	row := st.Paint(ic.Download+ic.Gap, ui.Cyan) + bar(st, d.Done, d.Expected, ui.Cyan) + fieldGap + st.Paint(ui.ByteProgress(d.Done, d.Expected), ui.Gray)
+	perSec := s.rate.perSecond(now)
+	if perSec <= 0 {
 		return row, true
 	}
-	row += "  " + st.Paint(ui.Bytes(rate)+"/s", ui.Cyan)
-	if eta := time.Duration((d.Expected-d.Done)/rate) * time.Second; eta >= time.Second {
-		row += "  " + st.Paint("ETA "+ui.Duration(eta), ui.Gray)
+	row += fieldGap + rate(st, perSec)
+	if eta := time.Duration((d.Expected-d.Done)/perSec) * time.Second; eta >= time.Second {
+		row += fieldGap + st.Paint(etaLabel+ui.Duration(eta), ui.Gray)
 	}
 	return row, true
 }
