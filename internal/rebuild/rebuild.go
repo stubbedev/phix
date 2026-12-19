@@ -18,6 +18,7 @@ import (
 	"github.com/stubbedev/phix/internal/closure"
 	"github.com/stubbedev/phix/internal/config"
 	"github.com/stubbedev/phix/internal/elevate"
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/nixlog"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
@@ -28,8 +29,6 @@ const (
 	DroidProfile  = "/nix/var/nix/profiles/nix-on-droid"
 	currentSystem = "/run/current-system"
 )
-
-var nixFlakeFlags = []string{"--extra-experimental-features", "nix-command flakes"}
 
 type Runtime struct {
 	Config  config.Config
@@ -219,8 +218,7 @@ type buildSpec struct {
 }
 
 func (b buildSpec) argv() []string {
-	argv := append([]string{"nix"}, nixFlakeFlags...)
-	argv = append(argv, "build", "--log-format", "internal-json", "--print-out-paths")
+	argv := nixcmd.Argv("build", "--log-format", "internal-json", "--print-out-paths")
 	if !b.linkResult {
 		argv = append(argv, "--no-link")
 	}
@@ -386,8 +384,7 @@ func HostAttrs(ctx context.Context, cfg config.Config) ([]string, error) {
 	if cfg.Platform == config.Android {
 		set = "nixOnDroidConfigurations"
 	}
-	argv := append([]string{"nix"}, nixFlakeFlags...)
-	argv = append(argv, "eval", "--json", cfg.FlakeRef()+"#"+set, "--apply", "builtins.attrNames")
+	argv := nixcmd.Argv("eval", "--json", cfg.FlakeRef()+"#"+set, "--apply", "builtins.attrNames")
 	out, err := proc.OutputQuiet(ctx, proc.Cmd{Argv: argv, Stdin: strings.NewReader("")})
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", set, err)
@@ -404,8 +401,7 @@ func Repl(ctx context.Context, rt Runtime, extra []string) error {
 	if rt.Config.Platform == config.Android {
 		attr = "nixOnDroidConfigurations." + rt.Config.Attr
 	}
-	argv := append([]string{"nix"}, nixFlakeFlags...)
-	argv = append(argv, "repl", rt.Config.FlakeRef()+"#"+attr)
+	argv := nixcmd.Argv("repl", rt.Config.FlakeRef()+"#"+attr)
 	return proc.Run(ctx, rt.Console.Cmd(append(argv, extra...)...))
 }
 

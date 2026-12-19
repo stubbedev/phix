@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/storepath"
 	"github.com/stubbedev/phix/internal/ui"
@@ -29,7 +30,7 @@ type pathInfo struct {
 }
 
 func pathInfoJSON(ctx context.Context, flags []string, paths ...string) ([]byte, error) {
-	argv := append([]string{"nix", "--extra-experimental-features", "nix-command", "path-info", "--json"}, flags...)
+	argv := append(nixcmd.Argv("path-info", "--json"), flags...)
 	return proc.OutputQuiet(ctx, proc.Cmd{Argv: append(argv, paths...), Stdin: strings.NewReader("")})
 }
 

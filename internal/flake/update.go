@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 )
@@ -73,7 +74,7 @@ func (r Repo) updateLock(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	argv := []string{"nix", "--extra-experimental-features", "nix-command flakes", "flake", "update", "--flake", r.Ref}
+	argv := nixcmd.Argv("flake", "update", "--flake", r.Ref)
 	if err := r.Console.RunIndented(ctx, proc.Cmd{Argv: argv, Stdin: r.Console.Stdin}, updateFormat); err != nil {
 		return fmt.Errorf("updating the inputs of %s: %w", r.Dir, err)
 	}

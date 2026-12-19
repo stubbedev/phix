@@ -11,17 +11,18 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/stubbedev/phix/internal/nixcmd"
 	"github.com/stubbedev/phix/internal/ui"
 )
 
 func checkNixAvailable() bool {
-	_, err := exec.LookPath("nix")
+	_, err := exec.LookPath(nixcmd.Program)
 	return err == nil
 }
 
 func runNixCommand(ctx context.Context, cwd string, args ...string) (bool, string, string) {
-	full := append([]string{"--extra-experimental-features", "nix-command flakes"}, args...)
-	cmd := exec.CommandContext(ctx, "nix", full...)
+	argv := nixcmd.Argv(args...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = cwd
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
@@ -47,7 +48,7 @@ func getFlakeInputs(ctx context.Context, flakeDir string) (*flakeArchive, string
 		low := strings.ToLower(stderr)
 		switch {
 		case strings.Contains(low, "experimental feature"):
-			return nil, "Flakes not enabled. Enable with: nix-command flakes experimental features"
+			return nil, "Flakes not enabled. Enable with: " + nixcmd.Features + " experimental features"
 		case strings.Contains(stderr, "does not provide attribute"):
 			return nil, "Invalid flake: " + strings.TrimSpace(stderr)
 		default:

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/stubbedev/phix/internal/config"
+	"github.com/stubbedev/phix/internal/nixcmd"
+	"github.com/stubbedev/phix/internal/proc"
 	"github.com/stubbedev/phix/internal/ui"
 )
 
@@ -46,7 +48,7 @@ func TestVerbProperties(t *testing.T) {
 func TestBuildSpecArgv(t *testing.T) {
 	spec := buildSpec{installable: "path:/f#x", impure: true, extra: []string{"-L", "--show-trace"}}
 	got := strings.Join(spec.argv(), " ")
-	want := "nix --extra-experimental-features nix-command flakes build --log-format internal-json --print-out-paths --no-link --impure path:/f#x -L --show-trace"
+	want := proc.Quote(nixcmd.Argv()) + " build --log-format internal-json --print-out-paths --no-link --impure path:/f#x -L --show-trace"
 	if got != want {
 		t.Fatalf("argv = %q\nwant  %q", got, want)
 	}
