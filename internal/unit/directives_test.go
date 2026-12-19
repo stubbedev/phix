@@ -3,6 +3,7 @@ package unit
 import (
 	"io/fs"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -132,7 +133,7 @@ func TestDirectiveValues(t *testing.T) {
 		},
 		{
 			"signals and kill mode", "a.service",
-			[][3]string{{"Service", "KillSignal", "INT"}, {"Service", "ReloadSignal", "10"}, {"Service", "KillMode", "mixed"}, {"Service", "SendSIGKILL", "no"}, {"Service", "ExecStart", "/bin/a"}},
+			[][3]string{{"Service", "KillSignal", "INT"}, {"Service", "ReloadSignal", strconv.Itoa(int(syscall.SIGUSR1))}, {"Service", "KillMode", "mixed"}, {"Service", "SendSIGKILL", "no"}, {"Service", "ExecStart", "/bin/a"}},
 			func(u *Unit) any {
 				return []any{u.Service.KillSignal, u.Service.ReloadSignal, u.Service.KillMode, u.Service.SendSIGKILL}
 			},
