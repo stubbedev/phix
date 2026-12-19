@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -724,6 +725,7 @@ func TestPostSwitchRunsTheActivatedGenerationsHooks(t *testing.T) {
 	previous, activated := hook("previous"), hook("activated")
 	newHarnessWith(t, []map[string]any{{"description": "Pushing", "exec": previous}})
 	app := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}, Terminal{})
+	app.activated = selfExecutable
 	rt, err := app.runtime()
 	if err != nil {
 		t.Fatal(err)
@@ -744,6 +746,86 @@ func TestPostSwitchRunsTheActivatedGenerationsHooks(t *testing.T) {
 	}
 	if _, err := os.Stat(previous + ".ran"); err == nil {
 		t.Error("the previous generation's hook ran")
+	}
+}
+
+func TestPostSwitchHandsOffToTheActivatedPhix(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		detail rebuild.Detail
+		want   string
+	}{
+		{"condensed", rebuild.DetailCondensed, "post-switch /nix/store/gen\n"},
+		{"full", rebuild.DetailFull, "post-switch /nix/store/gen --verbose\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inProcess := filepath.Join(dir, "in-process")
+			if err := os.WriteFile(inProcess, []byte("#!/bin/sh\ntouch "+inProcess+".ran\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			record := filepath.Join(dir, "record")
+			activated := filepath.Join(dir, "phix")
+			if err := os.WriteFile(activated, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > "+record+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			newHarnessWith(t, []map[string]any{{"description": "Pushing", "exec": inProcess}})
+			app := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}, Terminal{})
+			app.activated = func() (string, error) { return activated, nil }
+			rt, err := app.runtime()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := app.postSwitch(t.Context(), rt, "/nix/store/gen", tc.detail); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatalf("the activated phix was not run: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("the activated phix got %q, want %q", got, tc.want)
+			}
+			if _, err := os.Stat(inProcess + ".ran"); err == nil {
+				t.Error("the running phix also ran the hooks itself")
+			}
+		})
+	}
+}
+
+func TestPostSwitchKeepsTheActivatedPhixExitCode(t *testing.T) {
+	activated := filepath.Join(t.TempDir(), "phix")
+	if err := os.WriteFile(activated, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newHarness(t)
+	app := New(proc.Streams{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}, Terminal{})
+	app.activated = func() (string, error) { return activated, nil }
+	rt, err := app.runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.postSwitch(t.Context(), rt, "/nix/store/gen", rebuild.DetailCondensed)
+	if silent, ok := errors.AsType[*silentExit](err); !ok || silent.code != 3 {
+		t.Fatalf("postSwitch returned %v, want a silent exit with code 3", err)
+	}
+}
+
+func TestPostSwitchCommandRunsTheConfiguredHooks(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "record")
+	script := filepath.Join(dir, "hook")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > "+record+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessWith(t, []map[string]any{{"description": "Pushing", "exec": script, "args": []string{"push"}}})
+	h.mustRun("", "post-switch", "/nix/store/gen")
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "push /nix/store/gen\n"; string(got) != want {
+		t.Fatalf("hook got %q, want %q", got, want)
 	}
 }
 

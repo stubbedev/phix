@@ -156,7 +156,9 @@ closure diff and the `--ask` confirmation and before activation, with the
 new system's store path as their last argument; one that exits non-zero
 aborts the switch with an error naming it, before anything is activated.
 `postSwitch` hooks run after a successful `switch` or `upgrade` with the
-activated generation as their last argument. Both get `PHIX_FLAKE` set;
+activated generation as their last argument. They are read and run by the
+`phix` the switch put on `PATH`, so a switch that upgrades phix runs the new
+generation's hooks with the new phix. Both get `PHIX_FLAKE` set;
 `secretEnv` variables are decrypted from sops secrets under the flake's
 `secrets/`, and a hook whose secret does not exist yet is skipped with a
 warning.

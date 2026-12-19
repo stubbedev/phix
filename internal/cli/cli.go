@@ -48,15 +48,16 @@ type Terminal struct {
 }
 
 type App struct {
-	console  ui.Console
-	terminal Terminal
-	cfg      config.Config
-	cfgPath  string
-	cfgErr   error
-	attr     string
-	runner   proc.Runner
-	nix      *nixcmd.Nix
-	paths    func(config.Platform) rebuild.Paths
+	console   ui.Console
+	terminal  Terminal
+	cfg       config.Config
+	cfgPath   string
+	cfgErr    error
+	attr      string
+	runner    proc.Runner
+	nix       *nixcmd.Nix
+	paths     func(config.Platform) rebuild.Paths
+	activated func() (string, error)
 }
 
 func Main(args []string) int {
@@ -93,10 +94,11 @@ func detectTerminal(ctx context.Context) (Terminal, error) {
 
 func New(streams proc.Streams, terminal Terminal) *App {
 	a := &App{
-		console:  ui.Console{Streams: streams, OutStyle: terminal.Stdout, ErrStyle: terminal.Stderr},
-		terminal: terminal,
-		runner:   proc.RunnerFunc(proc.Run),
-		paths:    rebuild.DefaultPaths,
+		console:   ui.Console{Streams: streams, OutStyle: terminal.Stdout, ErrStyle: terminal.Stderr},
+		terminal:  terminal,
+		runner:    proc.RunnerFunc(proc.Run),
+		paths:     rebuild.DefaultPaths,
+		activated: activatedExecutable,
 	}
 	a.nix = nixcmd.New(a.runner)
 	path, err := config.DefaultPath(os.Getenv)
@@ -244,6 +246,7 @@ against the running generation, and only activation runs as root.
 		exclusive(a.trustCmd()),
 		exclusive(a.secretCmd()),
 		a.serviceCmd(),
+		a.postSwitchCmd(),
 	)
 	if a.cfgErr != nil || len(a.cfg.Commands) == 0 {
 		return root, nil

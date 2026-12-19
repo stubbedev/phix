@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -197,11 +199,68 @@ func (a *App) rebuildAndHook(ctx context.Context, rt rebuild.Runtime, v rebuild.
 }
 
 func (a *App) postSwitch(ctx context.Context, rt rebuild.Runtime, generation string, detail rebuild.Detail) error {
-	activated, err := config.Load(a.cfgPath, os.Getenv)
+	self, err := selfExecutable()
+	if err != nil {
+		return err
+	}
+	activated, err := a.activated()
+	if err != nil {
+		return err
+	}
+	if activated != self {
+		argv := []string{activated, postSwitchStage, generation}
+		if detail == rebuild.DetailFull {
+			argv = append(argv, "--"+nixVerboseLong)
+		}
+		err := rt.Runner.Run(ctx, rt.Console.Cmd(argv...))
+		if code, ok := proc.ExitCode(err); ok && code > 0 {
+			return &silentExit{code: code}
+		}
+		return err
+	}
+	cfg, err := config.Load(a.cfgPath, os.Getenv)
 	if err != nil {
 		return fmt.Errorf("loading the %s hooks of generation %s: %w", postSwitchStage, generation, err)
 	}
-	return a.runHooks(ctx, rt, postSwitchStage, activated.PostSwitch, generation, detail)
+	return a.runHooks(ctx, rt, postSwitchStage, cfg.PostSwitch, generation, detail)
+}
+
+func activatedExecutable() (string, error) {
+	path, err := exec.LookPath(config.Name)
+	if errors.Is(err, exec.ErrNotFound) {
+		return selfExecutable()
+	}
+	if err != nil {
+		return "", fmt.Errorf("looking up %s on PATH: %w", config.Name, err)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolving the activated %s %s: %w", config.Name, path, err)
+	}
+	return resolved, nil
+}
+
+func (a *App) postSwitchCmd() *cobra.Command {
+	var verbose bool
+	cmd := &cobra.Command{
+		Use:    postSwitchStage + " <generation>",
+		Short:  "Run the post-switch hooks of an activated generation",
+		Hidden: true,
+		Args:   exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rt, err := a.runtime()
+			if err != nil {
+				return err
+			}
+			detail := rebuild.DetailCondensed
+			if verbose {
+				detail = rebuild.DetailFull
+			}
+			return a.runHooks(cmd.Context(), rt, postSwitchStage, rt.Config.PostSwitch, args[0], detail)
+		},
+	}
+	cmd.Flags().BoolVar(&verbose, nixVerboseLong, false, "show the hooks' full output")
+	return cmd
 }
 
 func (a *App) runHooks(ctx context.Context, rt rebuild.Runtime, stage string, hooks []config.Hook, toplevel string, detail rebuild.Detail) error {
