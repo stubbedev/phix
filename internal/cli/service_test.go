@@ -230,3 +230,81 @@ func BenchmarkWriteStatusTable(b *testing.B) {
 		}
 	}
 }
+
+func TestParseSystemctl(t *testing.T) {
+	cases := []struct {
+		args  []string
+		verb  string
+		units []string
+		quiet bool
+		err   string
+	}{
+		{args: []string{flagUser}, verb: defaultSystemctl},
+		{args: []string{flagUser, "--no-pager", "-q", "is-active", "a", "b"}, verb: "is-active", units: []string{"a", "b"}, quiet: true},
+		{args: []string{"condrestart", flagUser, "x"}, verb: "condrestart", units: []string{"x"}},
+		{args: []string{flagUser, "status"}, verb: "status"},
+		{args: []string{"start", "a"}, err: "pass " + flagUser},
+		{args: []string{flagUser, systemctlSystem}, err: "no system manager"},
+		{args: []string{flagUser, systemctlNoBlock, "start", "a"}, err: "waits for every job"},
+		{args: []string{flagUser, "--frobnicate"}, err: "option --frobnicate is not supported"},
+		{args: []string{flagUser, "isolate", "a"}, err: "systemctl isolate is not supported"},
+		{args: []string{flagUser, "start"}, err: "systemctl start needs at least one unit"},
+	}
+	for _, c := range cases {
+		p, err := parseSystemctl(c.args)
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("parseSystemctl(%q) = %v, want an error containing %q", c.args, err, c.err)
+			}
+			continue
+		}
+		if err != nil || p.verb.name() != c.verb || !slices.Equal(p.units, c.units) || p.quiet != c.quiet {
+			t.Errorf("parseSystemctl(%q) = %s %q quiet=%v, %v; want %s %q quiet=%v", c.args, p.verb.name(), p.units, p.quiet, err, c.verb, c.units, c.quiet)
+		}
+	}
+}
+
+func TestSystemctlVerbsAreUnique(t *testing.T) {
+	seen := map[string]bool{}
+	help := systemctlHelp()
+	for _, v := range systemctlVerbs {
+		for _, n := range v.names {
+			if seen[n] {
+				t.Errorf("verb %s is listed twice", n)
+			}
+			seen[n] = true
+			if !strings.Contains(help, n) {
+				t.Errorf("the help lacks %s", n)
+			}
+		}
+	}
+}
+
+func TestParseJournalctl(t *testing.T) {
+	cases := []struct {
+		args []string
+		want journalctlArgs
+		err  string
+	}{
+		{args: []string{flagUser}, want: journalctlArgs{lines: -1}},
+		{args: []string{flagUser, "-u", "app", "-f", "-n", "5", "-o", "cat"}, want: journalctlArgs{unit: "app", lines: 5, follow: true, bare: true}},
+		{args: []string{"--unit=app", "--lines=0", "--output=short-iso", "-b", "-q"}, want: journalctlArgs{unit: "app", lines: 0}},
+		{args: []string{"-u", "a", "-u", "b"}, err: "only one unit"},
+		{args: []string{"-n", "-1"}, err: "not a non-negative number"},
+		{args: []string{"-n"}, err: "needs a value"},
+		{args: []string{"-o", "json"}, err: "supported: cat, short, short-iso, short-precise"},
+		{args: []string{"--since", "today"}, err: "option --since is not supported"},
+	}
+	for _, c := range cases {
+		got, err := parseJournalctl(c.args)
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("parseJournalctl(%q) = %v, want an error containing %q", c.args, err, c.err)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("parseJournalctl(%q) = %+v, %v; want %+v", c.args, got, err, c.want)
+		}
+	}
+}

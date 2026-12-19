@@ -104,7 +104,7 @@ func (h *harness) manager() *testManager {
 	h.t.Helper()
 	clock := &fakeClock{now: epoch}
 	fx := effects{clock: clock, random: func(limit time.Duration) time.Duration { return min(limit, fixedRandomization) }, local: time.UTC}
-	m := newManager(h.layout, Program{}, nil, fx)
+	m := newManager(h.layout, Program{}, os.Environ(), fx)
 	if err := h.layout.prepare(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -491,5 +491,177 @@ func TestListenNetworks(t *testing.T) {
 	}
 	if _, err := listenOne(unit.Listen{Network: unit.NetworkTCP, Address: "256.0.0.1:1"}, cfg); err == nil {
 		t.Error("listening on an invalid address succeeded")
+	}
+}
+
+func TestSystemState(t *testing.T) {
+	cases := []struct {
+		statuses []UnitStatus
+		want     SystemState
+	}{
+		{nil, SystemRunning},
+		{[]UnitStatus{{Active: StateActive}, {Active: StateInactive}}, SystemRunning},
+		{[]UnitStatus{{Active: StateActive}, {Active: StateActivating, Job: JobStart}}, SystemStarting},
+		{[]UnitStatus{{Active: StateActivating, Job: JobStart}, {Active: StateFailed}}, SystemDegraded},
+		{[]UnitStatus{{Active: StateInactive, LoadError: "bad"}}, SystemDegraded},
+	}
+	for _, c := range cases {
+		if got := SystemStateOf(c.statuses); got != c.want {
+			t.Errorf("SystemStateOf(%+v) = %s, want %s", c.statuses, got, c.want)
+		}
+	}
+	for state, up := range map[ActiveState]bool{StateActive: true, StateReloading: true, StateActivating: false, StateDeactivating: false, StateInactive: false, StateFailed: false} {
+		if state.Up() != up {
+			t.Errorf("%s.Up() = %v", state, !up)
+		}
+	}
+}
+
+func TestFixedDelay(t *testing.T) {
+	limit := time.Hour
+	a := fixedDelay("a.timer", limit, "phone", 1000)
+	if a != fixedDelay("a.timer", limit, "phone", 1000) {
+		t.Error("the fixed delay is not stable")
+	}
+	cases := []struct {
+		name, host string
+		uid        int
+	}{{"b.timer", "phone", 1000}, {"a.timer", "tablet", 1000}, {"a.timer", "phone", 1001}}
+	for _, c := range cases {
+		if d := fixedDelay(c.name, limit, c.host, c.uid); d == a || d < 0 || d >= limit {
+			t.Errorf("fixedDelay(%+v) = %v, want a different delay within %v", c, d, limit)
+		}
+	}
+	if d := fixedDelay("a.timer", 0, "phone", 1000); d != 0 {
+		t.Errorf("fixedDelay without a limit = %v", d)
+	}
+}
+
+func TestNotifyMessages(t *testing.T) {
+	h := newHarness(t)
+	h.install("n.target", "")
+	tm := h.manager()
+	var reloaded []error
+	steps := []struct {
+		msg    string
+		active ActiveState
+		sub    SubState
+		status string
+	}{
+		{"STATUS=warming up\nignored line\nMAINPID=1", StateActive, SubRunning, "warming up"},
+		{"RELOADING=1", StateReloading, SubReloadNotify, "warming up"},
+		{"READY=1\nSTATUS=ready", StateActive, SubRunning, "ready"},
+		{"ERRNO=5\nSTOPPING=1", StateActive, SubRunning, "errno 5"},
+	}
+	tm.do(func(m *Manager) {
+		st := m.states[tm.name("n.target")]
+		m.setState(st, StateActive, SubRunning)
+		st.reloadWaiter = func(err error) { reloaded = append(reloaded, err) }
+		for _, s := range steps {
+			m.notified(st, s.msg)
+			if st.active != s.active || st.sub != s.sub || st.statusText != s.status {
+				t.Errorf("after %q: %s/%s %q; want %s/%s %q", s.msg, st.active, st.sub, st.statusText, s.active, s.sub, s.status)
+			}
+		}
+	})
+	if len(reloaded) != 1 || reloaded[0] != nil {
+		t.Errorf("reload waiters = %v, want one success", reloaded)
+	}
+}
+
+func TestReloadAndResetFailed(t *testing.T) {
+	h := newHarness(t)
+	h.install("r.service", "[Service]\nExecStart=sleep 3600\nExecReload=/bin/sh -c 'echo reloaded >> %h/reloads'\n")
+	h.install("plain.service", "[Service]\nExecStart=sleep 3600\n")
+	h.install("broken.target", "[Unit]\nAssertPathExists=/nonexistent/phix\n")
+	tm := h.manager()
+	reload := func(name string) error {
+		errs := make(chan error, 1)
+		tm.do(func(m *Manager) { m.reload(m.states[tm.name(name)], func(err error) { errs <- err }) })
+		return <-errs
+	}
+	if err := reload("r.service"); err == nil || !strings.Contains(err.Error(), "cannot reload, the unit is inactive") {
+		t.Errorf("reloading an inactive unit = %v", err)
+	}
+	for _, n := range []string{"r.service", "plain.service"} {
+		if err := tm.start(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reload("r.service"); err != nil {
+		t.Fatal(err)
+	}
+	if st := tm.state("r.service"); st.Active != StateActive || st.Sub != SubRunning {
+		t.Errorf("after reload: %+v", st)
+	}
+	if data, err := os.ReadFile(h.file("reloads")); err != nil || string(data) != "reloaded\n" {
+		t.Errorf("ExecReload output = %q, %v", data, err)
+	}
+	if err := reload("plain.service"); err == nil || !strings.Contains(err.Error(), "does not support reload") {
+		t.Errorf("reloading a unit without ExecReload = %v", err)
+	}
+	if err := tm.start("broken.target"); err == nil {
+		t.Fatal("starting broken.target succeeded")
+	}
+	if st := tm.state("broken.target"); st.Active != StateFailed || st.Result != ResultAssert {
+		t.Fatalf("broken.target = %+v", st)
+	}
+	tm.m.ask(func() Response { return tm.m.resetFailed([]string{"broken.target"}) })
+	if st := tm.state("broken.target"); st.Active != StateInactive || st.Result != ResultNone {
+		t.Errorf("after reset-failed: %+v", st)
+	}
+}
+
+func TestServiceEnvironment(t *testing.T) {
+	h := newHarness(t)
+	host := h.layout.Host
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(host.EnvironmentDir(), "10-a"+unit.ConfSuffix), "FROM_D=d\nREF=${FROM_D}-x\n")
+	write(filepath.Join(host.EnvironmentDir(), "ignored.txt"), "NOT=loaded\n")
+	write(host.ManagerConfig(), "[Manager]\nDefaultEnvironment=FROM_CONF=c\n")
+	write(filepath.Join(host.Home, "env"), "FROM_FILE=f\nDROP=me\n")
+	h.install("e.service", "[Service]\nExecStart=/bin/true\nEnvironment=FROM_UNIT=u\nEnvironmentFile=%h/env\nEnvironmentFile=-%h/missing\nUnsetEnvironment=DROP\nStateDirectory=app\nCacheDirectory=one two\n")
+	tm := h.manager()
+	var env unit.Env
+	var err error
+	tm.do(func(m *Manager) {
+		st := m.states[tm.name("e.service")]
+		if env, err = m.serviceEnv(st); err == nil {
+			st.env = env
+			err = m.makeDirectories(st)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"FROM_D": "d", "REF": "d-x", "FROM_CONF": "c", "FROM_FILE": "f", "FROM_UNIT": "u",
+		envHome: host.Home, envRuntimeDir: host.RuntimeDir, envUser: host.User,
+		envStateDirs: filepath.Join(host.StateHome, "app"),
+		envCacheDirs: filepath.Join(host.CacheHome, "one") + directoryListSep + filepath.Join(host.CacheHome, "two"),
+	}
+	for k, v := range want {
+		if env[k] != v {
+			t.Errorf("%s = %q, want %q", k, env[k], v)
+		}
+	}
+	for _, k := range []string{"NOT", "DROP"} {
+		if _, ok := env[k]; ok {
+			t.Errorf("%s is set", k)
+		}
+	}
+	if env[envInvocationID] == "" || env[envManagerPID] == "" {
+		t.Errorf("invocation id %q, manager pid %q", env[envInvocationID], env[envManagerPID])
+	}
+	if info, err := os.Stat(filepath.Join(host.CacheHome, "two")); err != nil || !info.IsDir() {
+		t.Errorf("CacheDirectory two: %v, %v", info, err)
 	}
 }
