@@ -98,7 +98,8 @@ reports that it is unavailable rather than returning empty results.
 ## Runtime
 
 phix builds for Linux and macOS (`x86_64-linux`, `aarch64-linux`,
-`aarch64-darwin`), and CI builds and tests each one: `nix run
+`aarch64-darwin`). CI builds and tests the Linux ones and cross-compiles for
+macOS: `nix run
 github:stubbedev/phix -- mcp` or `go install github.com/stubbedev/phix@latest`.
 The rebuild verbs target NixOS and nix-on-droid; `phix mcp` needs no phix
 config and runs on all of them. `phix service` runs on nix-on-droid, where no
