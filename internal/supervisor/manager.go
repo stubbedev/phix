@@ -124,8 +124,9 @@ type Manager struct {
 	fx        effects
 	started   time.Time
 
-	events chan func()
-	done   chan struct{}
+	events   chan func()
+	done     chan struct{}
+	released chan struct{}
 
 	env          unit.Env
 	set          *unit.Set
@@ -150,6 +151,7 @@ func newManager(layout Layout, program Program, inherited []string, fx effects) 
 		started:   fx.clock.Now(),
 		events:    make(chan func(), eventQueue),
 		done:      make(chan struct{}),
+		released:  make(chan struct{}),
 		states:    map[unit.Name]*state{},
 		jobs:      map[unit.Name]*job{},
 	}

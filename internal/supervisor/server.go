@@ -19,6 +19,8 @@ import (
 	"github.com/stubbedev/phix/internal/unit"
 )
 
+const farewellTimeout = 5 * time.Second
+
 var ErrAlreadyRunning = errors.New("another phix service supervisor is already running")
 
 func Supervise(ctx context.Context, layout Layout, program Program, inherited []string, ready func(error)) error {
@@ -53,11 +55,6 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 		ready(err)
 		return err
 	}
-	defer func() {
-		if err := os.Remove(layout.Socket()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			reportErr(fmt.Errorf("removing %s: %w", layout.Socket(), err))
-		}
-	}()
 	if err := os.Chmod(layout.Socket(), 0o600); err != nil {
 		err = fmt.Errorf("restricting %s: %w", layout.Socket(), err)
 		ready(err)
@@ -81,7 +78,7 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 	ready(nil)
 
 	var conns sync.WaitGroup
-	go func() {
+	conns.Go(func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
@@ -89,15 +86,33 @@ func Supervise(ctx context.Context, layout Layout, program Program, inherited []
 			}
 			conns.Go(func() { m.serve(conn) })
 		}
-	}()
+	})
 	stopOnCancel := context.AfterFunc(ctx, func() { m.post(m.beginShutdown) })
 	defer stopOnCancel()
 	<-m.done
 	m.slog("stopped")
-	if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("closing %s: %w", layout.Socket(), err)
+	var failures []error
+	if err := listener.Close(); err != nil {
+		failures = append(failures, fmt.Errorf("closing %s: %w", layout.Socket(), err))
 	}
-	return nil
+	if err := lock.Close(); err != nil {
+		failures = append(failures, fmt.Errorf("releasing %s: %w", layout.Lock(), err))
+	}
+	close(m.released)
+	waitAtMost(&conns, farewellTimeout)
+	return errors.Join(failures...)
+}
+
+func waitAtMost(wg *sync.WaitGroup, limit time.Duration) {
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(limit):
+	}
 }
 
 func (m *Manager) serve(conn net.Conn) {
@@ -133,7 +148,7 @@ func (m *Manager) serve(conn net.Conn) {
 		send(m.ask(func() Response { return m.resetFailed(req.Units) }))
 	case OpShutdown:
 		m.post(m.beginShutdown)
-		<-m.done
+		<-m.released
 		send(Response{Done: true})
 	case OpFollow:
 		m.serveLogs(conn, req, send)
@@ -145,11 +160,25 @@ func (m *Manager) serve(conn net.Conn) {
 func (m *Manager) ask(f func() Response) Response {
 	reply := make(chan Response, 1)
 	m.post(func() { reply <- f() })
-	select {
-	case r := <-reply:
-		return r
-	case <-m.done:
+	r, ok := beforeDone(m, reply)
+	if !ok {
 		return Response{Error: "the supervisor is shutting down"}
+	}
+	return r
+}
+
+func beforeDone[T any](m *Manager, replies <-chan T) (T, bool) {
+	select {
+	case r := <-replies:
+		return r, true
+	case <-m.done:
+	}
+	select {
+	case r := <-replies:
+		return r, true
+	default:
+		var none T
+		return none, false
 	}
 }
 
@@ -213,13 +242,12 @@ func (m *Manager) control(op Op, args []string) Response {
 	})
 	var failures []string
 	for range args {
-		select {
-		case err := <-results:
-			if err != nil {
-				failures = append(failures, err.Error())
-			}
-		case <-m.done:
+		err, ok := beforeDone(m, results)
+		if !ok {
 			return Response{Error: "the supervisor shut down before the jobs finished"}
+		}
+		if err != nil {
+			failures = append(failures, err.Error())
 		}
 	}
 	if resolveErr != nil {
@@ -242,7 +270,7 @@ func (m *Manager) serveSync(req Request, send func(Response) bool) {
 			return Response{Restarting: true, Changes: changes}
 		})
 		send(r)
-		<-m.done
+		<-m.released
 		return
 	}
 	reply := make(chan Response, 1)
@@ -256,12 +284,11 @@ func (m *Manager) serveSync(req Request, send func(Response) bool) {
 			reply <- Response{Changes: changes, Failures: failures, Done: true}
 		})
 	})
-	select {
-	case r := <-reply:
-		send(r)
-	case <-m.done:
-		send(Response{Error: "the supervisor shut down during the sync"})
+	r, ok := beforeDone(m, reply)
+	if !ok {
+		r = Response{Error: "the supervisor shut down during the sync"}
 	}
+	send(r)
 }
 
 func (m *Manager) serveLogs(conn net.Conn, req Request, send func(Response) bool) {

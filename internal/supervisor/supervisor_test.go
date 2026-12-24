@@ -696,6 +696,32 @@ func TestStartupFailuresShowTheLogs(t *testing.T) {
 	}
 }
 
+func TestShutdownReplyFollowsTheRelease(t *testing.T) {
+	for _, req := range []Request{{Op: OpShutdown}, {Op: OpSync, Executable: "/another/phix"}} {
+		t.Run(string(req.Op), func(t *testing.T) {
+			h := newHarness(t)
+			for range 100 {
+				h.start()
+				if _, err := h.client.Call(context.Background(), req); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.client.Ping(context.Background()); !errors.Is(err, ErrNotRunning) {
+					t.Fatalf("ping after the reply = %v, want ErrNotRunning", err)
+				}
+				lock, err := os.OpenFile(h.layout.Lock(), os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatalf("the lock is still held after the reply: %v", err)
+				}
+				lock.Close()
+				h.stop()
+			}
+		})
+	}
+}
+
 func TestSecondSupervisorReportsRunning(t *testing.T) {
 	h := newHarness(t)
 	h.start()
