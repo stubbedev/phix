@@ -12,6 +12,7 @@ phix diff [a] [b]  # package diff between generations (default: previous vs curr
 phix diff --inputs [rev]  # flake input changes since a git revision (default: HEAD)
 phix generations   # running and boot generations, versions, closure sizes
 phix secret        # edit, set or rotate a sops secret under secrets/
+phix whoami        # this machine's age recipients, one "<name> <recipient>" line each
 phix trust         # add an age, post-quantum age or ssh-ed25519 recipient and re-wrap secrets/*
 phix mcp           # MCP server for nixpkgs, options, flakes, caches and docs
 phix service       # run home-manager's systemd user units on Android
@@ -109,9 +110,13 @@ systemd does; unit files are parsed with
 phix drives `nix`, `git`, `sops`, `sudo` and `systemd-run`; the package puts
 `sops` on its PATH. `trust` takes an age key (`age1…`), a post-quantum age key
 (`age1pq1…`) or an `ssh-ed25519` public key, validates it in-process, and stores
-it in canonical form. `whoami` derives this host's age recipient from its SSH
-key in-process, so `age` and `ssh-to-age` are only needed by the test suite, which
-checks the conversion against `ssh-to-age`.
+it in canonical form. `whoami` prints the recipients configured in
+`programs.phix.recipients`, for machines that hold native age identities, and
+otherwise derives one from the SSH key in-process, so `age` and `ssh-to-age` are
+only needed by the test suite, which checks the conversion against `ssh-to-age`.
+`trust` reads as many `<name> <recipient>` lines as it is piped and re-wraps
+once, so `ssh other phix whoami | phix trust` trusts all of a machine's
+identities.
 
 ## Home Manager
 
@@ -126,6 +131,12 @@ The flake exports `homeManagerModules.default`:
     flake = "/etc/nixos/dotfiles";
     platform = "nixos"; # or "android" for nix-on-droid
     attr = "desktop";
+    recipients = [
+      {
+        name = "desktop";
+        file = "/home/me/.local/share/sops-nix/key.txt.pub";
+      }
+    ];
     commands = [
       {
         name = "clean";

@@ -36,7 +36,7 @@ func shortHostname() (string, error) {
 func (a *App) whoamiCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:               "whoami",
-		Short:             `Print "<hostname> <age-pubkey>" for this machine`,
+		Short:             `Print "<name> <age-recipient>" for each of this machine's identities`,
 		GroupID:           groupMaintain,
 		Args:              noArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
@@ -45,18 +45,43 @@ func (a *App) whoamiCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			host, err := shortHostname()
+			own, err := ownRecipients(cfg)
 			if err != nil {
 				return err
 			}
-			pubkey, err := sops.AgePubkey(cfg.SSHPublicKey())
-			if err != nil {
-				return err
+			for _, r := range own {
+				fmt.Fprintln(a.console.Stdout, r)
 			}
-			fmt.Fprintf(a.console.Stdout, "%s %s\n", host, pubkey)
 			return nil
 		},
 	}
+}
+
+func ownRecipients(cfg config.Config) ([]sops.NamedRecipient, error) {
+	if len(cfg.Recipients) == 0 {
+		host, err := shortHostname()
+		if err != nil {
+			return nil, err
+		}
+		derived, err := sops.AgePubkey(cfg.SSHPublicKey())
+		if err != nil {
+			return nil, err
+		}
+		return []sops.NamedRecipient{{Name: host, Recipient: derived}}, nil
+	}
+	return configuredRecipients(cfg.Recipients)
+}
+
+func configuredRecipients(files []config.RecipientFile) ([]sops.NamedRecipient, error) {
+	own := make([]sops.NamedRecipient, len(files))
+	for i, r := range files {
+		recipient, err := sops.ReadRecipient(r.File)
+		if err != nil {
+			return nil, err
+		}
+		own[i] = sops.NamedRecipient{Name: r.Name, Recipient: recipient}
+	}
+	return own, nil
 }
 
 func (a *App) trustCmd() *cobra.Command {
@@ -69,8 +94,8 @@ A recipient is an age key (age1…), a post-quantum age key (age1pq1…, from
 age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
 
   phix trust <name> <recipient>
-  phix trust <recipient>        name it after this host if the key is ours, else the key's last 8 characters
-  cmd | phix trust              read "<name> <recipient>" from stdin, e.g. ssh other phix whoami | phix trust`,
+  phix trust <recipient>        name it as phix whoami does if the key is ours, else the key's last 8 characters
+  cmd | phix trust              read "<name> <recipient>" lines from stdin, e.g. ssh other phix whoami | phix trust`,
 		GroupID:           groupMaintain,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -78,30 +103,40 @@ age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
 			if err != nil {
 				return err
 			}
-			req, err := sops.ParseTrustArgs(args, a.console.Stdin, a.terminal.StdinTTY)
+			recipients, err := sops.ParseTrustArgs(args, a.console.Stdin, a.terminal.StdinTTY)
 			if err != nil {
 				return err
 			}
-			if req.Name == "" {
-				if req.Name, err = a.autoName(cfg, req.Recipient); err != nil {
+			for i, r := range recipients {
+				if r.Name != "" {
+					continue
+				}
+				if recipients[i].Name, err = autoName(cfg, r.Recipient); err != nil {
 					return err
 				}
 			}
-			return a.store(cfg).Trust(cmd.Context(), req)
+			return a.store(cfg).Trust(cmd.Context(), recipients)
 		},
 	}
 }
 
-func (a *App) autoName(cfg config.Config, recipient agekey.Recipient) (string, error) {
+func autoName(cfg config.Config, recipient agekey.Recipient) (string, error) {
 	host, err := shortHostname()
 	if err != nil {
 		return "", err
 	}
-	local, err := sops.LocalRecipients(cfg.SSHPublicKey())
+	fromSSH, err := sops.LocalRecipients(cfg.SSHPublicKey())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	return sops.AutoName(recipient, local, host), nil
+	own, err := configuredRecipients(cfg.Recipients)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	for _, r := range fromSSH {
+		own = append(own, sops.NamedRecipient{Name: host, Recipient: r})
+	}
+	return sops.AutoName(recipient, own), nil
 }
 
 func (a *App) secretCmd() *cobra.Command {

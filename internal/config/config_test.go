@@ -16,6 +16,9 @@ const validConfig = `flake: /etc/nixos/dotfiles
 platform: nixos
 attr: desktop
 ssh_key: /home/u/.ssh/id_ed25519
+recipients:
+  - name: desktop
+    file: /home/u/identity.pub
 hooks:
   pre_switch:
     - description: Checking the closure
@@ -48,6 +51,9 @@ func TestParseValid(t *testing.T) {
 	}
 	if cfg.SSHPublicKey() != "/home/u/.ssh/id_ed25519.pub" {
 		t.Fatalf("SSHPublicKey = %q", cfg.SSHPublicKey())
+	}
+	if want := []RecipientFile{{Name: "desktop", File: "/home/u/identity.pub"}}; !reflect.DeepEqual(cfg.Recipients, want) {
+		t.Fatalf("recipients = %+v, want %+v", cfg.Recipients, want)
 	}
 	if len(cfg.Commands) != 1 || cfg.Commands[0].Complete[0] != (Choice{Name: "build", Description: "Build it"}) {
 		t.Fatalf("commands = %+v", cfg.Commands)
@@ -96,6 +102,8 @@ func TestParseRejects(t *testing.T) {
 		"unknown hook field": strings.Replace(validConfig, "      args:", "      argv:", 1),
 		"bad attr":           strings.Replace(validConfig, "attr: desktop", "attr: a.b", 1),
 		"relative ssh key":   strings.Replace(validConfig, "/home/u/.ssh/id_ed25519", "id_ed25519", 1),
+		"relative recipient": strings.Replace(validConfig, "/home/u/identity.pub", "identity.pub", 1),
+		"bad recipient name": strings.Replace(validConfig, "name: desktop", "name: my desktop", 1),
 		"relative hook":      strings.Replace(validConfig, "/nix/store/x-push/bin/push", "push", 1),
 		"relative pre hook":  strings.Replace(validConfig, "/nix/store/x-check/bin/check", "check", 1),
 		"hook description":   strings.Replace(validConfig, "description: Pushing the closure", "description: \"\"", 1),

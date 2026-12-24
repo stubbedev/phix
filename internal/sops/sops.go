@@ -44,7 +44,7 @@ const (
 
 var (
 	secretNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	trustNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	TrustNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	binaryInput       = []string{flagInputType, formatBinary}
 	binaryMode        = append(slices.Clone(binaryInput), flagOutputType, formatBinary)
 )
@@ -210,47 +210,78 @@ func LocalRecipients(sshPublicKey string) ([]agekey.Recipient, error) {
 	return []agekey.Recipient{derived, native}, nil
 }
 
-type TrustRequest struct {
+func ReadRecipient(path string) (agekey.Recipient, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading an age recipient: %w", err)
+	}
+	recipient, err := agekey.ParseRecipient(strings.TrimSpace(string(data)))
+	if err != nil {
+		return "", fmt.Errorf("reading an age recipient from %s: %w", path, err)
+	}
+	return recipient, nil
+}
+
+type NamedRecipient struct {
 	Name      string
 	Recipient agekey.Recipient
 }
 
-func ParseTrustArgs(args []string, stdin io.Reader, stdinTTY bool) (TrustRequest, error) {
+func (r NamedRecipient) String() string { return r.Name + " " + string(r.Recipient) }
+
+func ParseTrustArgs(args []string, stdin io.Reader, stdinTTY bool) ([]NamedRecipient, error) {
 	if len(args) > 0 {
-		return parseTrustTokens(args)
+		recipient, err := parseTrustTokens(args)
+		if err != nil {
+			return nil, err
+		}
+		return []NamedRecipient{recipient}, nil
 	}
 	if stdinTTY {
-		return TrustRequest{}, usage.Errorf("trust needs a recipient: phix trust [name] <recipient>, or pipe '<name> <recipient>' in (e.g. ssh other phix whoami | phix trust)")
+		return nil, usage.Errorf("trust needs a recipient: phix trust [name] <recipient>, or pipe '<name> <recipient>' lines in (e.g. ssh other phix whoami | phix trust)")
 	}
-	line, err := bufio.NewReader(stdin).ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return TrustRequest{}, fmt.Errorf("reading the recipient from stdin: %w", err)
+	var recipients []NamedRecipient
+	lines := bufio.NewScanner(stdin)
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) == 0 {
+			continue
+		}
+		recipient, err := parseTrustTokens(fields)
+		if err != nil {
+			return nil, err
+		}
+		recipients = append(recipients, recipient)
 	}
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return TrustRequest{}, usage.Errorf("trust: empty stdin (expected '<name> <recipient>' or '<recipient>')")
+	if err := lines.Err(); err != nil {
+		return nil, fmt.Errorf("reading recipients from stdin: %w", err)
 	}
-	return parseTrustTokens(fields)
+	if len(recipients) == 0 {
+		return nil, usage.Errorf("trust: empty stdin (expected '<name> <recipient>' or '<recipient>' lines)")
+	}
+	return recipients, nil
 }
 
-func parseTrustTokens(tokens []string) (TrustRequest, error) {
+func parseTrustTokens(tokens []string) (NamedRecipient, error) {
 	whole, err := agekey.ParseRecipient(strings.Join(tokens, " "))
 	if err == nil {
-		return TrustRequest{Recipient: whole}, nil
+		return NamedRecipient{Recipient: whole}, nil
 	}
 	if len(tokens) == 1 {
-		return TrustRequest{}, usage.Errorf("trust: %v", err)
+		return NamedRecipient{}, usage.Errorf("trust: %v", err)
 	}
 	recipient, err := agekey.ParseRecipient(strings.Join(tokens[1:], " "))
 	if err != nil {
-		return TrustRequest{}, usage.Errorf("trust: %v", err)
+		return NamedRecipient{}, usage.Errorf("trust: %v", err)
 	}
-	return TrustRequest{Name: tokens[0], Recipient: recipient}, nil
+	return NamedRecipient{Name: tokens[0], Recipient: recipient}, nil
 }
 
-func AutoName(recipient agekey.Recipient, local []agekey.Recipient, hostname string) string {
-	if slices.Contains(local, recipient) {
-		return hostname
+func AutoName(recipient agekey.Recipient, local []NamedRecipient) string {
+	for _, own := range local {
+		if own.Recipient == recipient {
+			return own.Name
+		}
 	}
 	if len(recipient) <= autoNameSuffix {
 		return string(recipient)
@@ -259,15 +290,17 @@ func AutoName(recipient agekey.Recipient, local []agekey.Recipient, hostname str
 }
 
 func ValidateTrustName(name string) error {
-	if !trustNamePattern.MatchString(name) {
-		return usage.Errorf("trust: name %q must match %s", name, trustNamePattern)
+	if !TrustNamePattern.MatchString(name) {
+		return usage.Errorf("trust: name %q must match %s", name, TrustNamePattern)
 	}
 	return nil
 }
 
-func (s Store) Trust(ctx context.Context, req TrustRequest) error {
-	if err := ValidateTrustName(req.Name); err != nil {
-		return err
+func (s Store) Trust(ctx context.Context, recipients []NamedRecipient) error {
+	for _, r := range recipients {
+		if err := ValidateTrustName(r.Name); err != nil {
+			return err
+		}
 	}
 	names, err := s.SecretNames()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -282,19 +315,32 @@ func (s Store) Trust(ctx context.Context, req TrustRequest) error {
 	if err != nil {
 		return fmt.Errorf("trust: %w", err)
 	}
-	updated, added, err := AddRecipient(saved[0].data, string(req.Recipient), req.Name)
-	if err != nil {
-		return fmt.Errorf("trust: adding %s to %s: %w", req.Recipient, s.configPath(), err)
+	out := s.Console.Out()
+	updated := saved[0].data
+	added := make([]NamedRecipient, 0, len(recipients))
+	for _, r := range recipients {
+		doc, isNew, err := AddRecipient(updated, string(r.Recipient), r.Name)
+		if err != nil {
+			return fmt.Errorf("trust: adding %s to %s: %w", r.Recipient, s.configPath(), err)
+		}
+		if !isNew {
+			out.Done("%s already present in %s", r.Recipient, ConfigFile)
+			continue
+		}
+		updated = doc
+		added = append(added, r)
 	}
-	if !added {
-		s.Console.Out().Done("%s already present in %s, nothing to do", req.Recipient, ConfigFile)
+	if len(added) == 0 {
 		return nil
 	}
 	if err := atomicfile.WriteKeepingMode(s.configPath(), updated); err != nil {
 		return fmt.Errorf("trust: %w", err)
 	}
-	out := s.Console.Out()
-	out.Done("Added %s → %s to %s", out.Style.Paint(req.Name, ui.Bold), req.Recipient, ConfigFile)
+	addedNames := make([]string, len(added))
+	for i, r := range added {
+		addedNames[i] = r.Name
+		out.Done("Added %s → %s to %s", out.Style.Paint(r.Name, ui.Bold), r.Recipient, ConfigFile)
+	}
 
 	if err := s.rewrap(ctx, saved[1:]); err != nil {
 		if restoreErr := restore(saved); restoreErr != nil {
@@ -304,11 +350,12 @@ func (s Store) Trust(ctx context.Context, req TrustRequest) error {
 		return fmt.Errorf("trust: %w", err)
 	}
 
-	out.Done("Trusted %s across %d secret file(s)", out.Style.Paint(req.Name, ui.Bold), len(names))
+	trusted := strings.Join(addedNames, ", ")
+	out.Done("Trusted %s across %d secret file(s)", out.Style.Paint(trusted, ui.Bold), len(names))
 	shell := func(format string, args ...any) string { return out.Style.Paint(fmt.Sprintf(format, args...), ui.Cyan) }
 	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Review:", ui.Bold), shell("git -C %q diff -- %s %s/", s.Flake, ConfigFile, SecretsDir))
 	fmt.Fprintf(out.W, "  %s  %s\n", out.Style.Paint("Commit:", ui.Bold), shell("git -C %q add %s %s/ && \\", s.Flake, ConfigFile, SecretsDir))
-	fmt.Fprintf(out.W, "           %s\n", shell("git -C %q commit -m \"trust: add %s age recipient\"", s.Flake, req.Name))
+	fmt.Fprintf(out.W, "           %s\n", shell("git -C %q commit -m \"trust: add %s age recipient\"", s.Flake, trusted))
 	return nil
 }
 

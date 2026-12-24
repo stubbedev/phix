@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -117,23 +118,23 @@ func TestParseTrustArgs(t *testing.T) {
 		args  []string
 		stdin string
 		tty   bool
-		want  TrustRequest
+		want  []NamedRecipient
 	}{
-		{[]string{"n", newKey}, "", true, TrustRequest{Name: "n", Recipient: newKey}},
-		{[]string{newKey}, "", true, TrustRequest{Recipient: newKey}},
-		{[]string{strings.ToUpper(newKey)}, "", true, TrustRequest{Recipient: newKey}},
-		{nil, "host " + newKey + "\nignored\n", false, TrustRequest{Name: "host", Recipient: newKey}},
-		{nil, newKey, false, TrustRequest{Recipient: newKey}},
-		{[]string{"n", sshKey + " me@host"}, "", true, TrustRequest{Name: "n", Recipient: sshKey}},
-		{append([]string{"n"}, strings.Fields(sshKey+" me@host")...), "", true, TrustRequest{Name: "n", Recipient: sshKey}},
-		{strings.Fields(sshKey + " me@host"), "", true, TrustRequest{Recipient: sshKey}},
-		{nil, "host " + sshKey + " me@host\n", false, TrustRequest{Name: "host", Recipient: sshKey}},
-		{nil, sshKey + "\n", false, TrustRequest{Recipient: sshKey}},
+		{[]string{"n", newKey}, "", true, []NamedRecipient{{Name: "n", Recipient: newKey}}},
+		{[]string{newKey}, "", true, []NamedRecipient{{Recipient: newKey}}},
+		{[]string{strings.ToUpper(newKey)}, "", true, []NamedRecipient{{Recipient: newKey}}},
+		{nil, "host " + newKey + "\n\nother " + firstKey + "\n", false, []NamedRecipient{{Name: "host", Recipient: newKey}, {Name: "other", Recipient: firstKey}}},
+		{nil, newKey, false, []NamedRecipient{{Recipient: newKey}}},
+		{[]string{"n", sshKey + " me@host"}, "", true, []NamedRecipient{{Name: "n", Recipient: sshKey}}},
+		{append([]string{"n"}, strings.Fields(sshKey+" me@host")...), "", true, []NamedRecipient{{Name: "n", Recipient: sshKey}}},
+		{strings.Fields(sshKey + " me@host"), "", true, []NamedRecipient{{Recipient: sshKey}}},
+		{nil, "host " + sshKey + " me@host\n", false, []NamedRecipient{{Name: "host", Recipient: sshKey}}},
+		{nil, sshKey + "\n", false, []NamedRecipient{{Recipient: sshKey}}},
 	}
 	for _, c := range cases {
 		got, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin), c.tty)
-		if err != nil || got != c.want {
-			t.Errorf("ParseTrustArgs(%v, %q) = %+v, %v", c.args, c.stdin, got, err)
+		if err != nil || !slices.Equal(got, c.want) {
+			t.Errorf("ParseTrustArgs(%v, %q) = %+v, %v; want %+v", c.args, c.stdin, got, err, c.want)
 		}
 	}
 	for _, c := range []struct {
@@ -148,6 +149,7 @@ func TestParseTrustArgs(t *testing.T) {
 		{[]string{"a", "b", "c"}, "", true},
 		{[]string{"n", "ssh-rsa", "AAAAB3NzaC1yc2EAAAADAQABAAABAQC"}, "", true},
 		{nil, "host not-a-key\n", false},
+		{nil, "host " + newKey + "\nnot-a-key\n", false},
 	} {
 		if _, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin), c.tty); !usage.Is(err) {
 			t.Errorf("ParseTrustArgs(%v, %q, tty=%v) = %v, want a usage error", c.args, c.stdin, c.tty, err)
@@ -156,16 +158,16 @@ func TestParseTrustArgs(t *testing.T) {
 }
 
 func TestAutoName(t *testing.T) {
-	local := []agekey.Recipient{firstKey, sshKey}
+	local := []NamedRecipient{{Name: "desktop", Recipient: firstKey}, {Name: "desktop-host", Recipient: secondKey}}
 	for _, own := range local {
-		if got := AutoName(own, local, "desktop"); got != "desktop" {
-			t.Fatalf("own key %q named %q", own, got)
+		if got := AutoName(own.Recipient, local); got != own.Name {
+			t.Fatalf("own key %q named %q, want %q", own.Recipient, got, own.Name)
 		}
 	}
-	if got := AutoName(newKey, local, "desktop"); got != newKey[len(newKey)-8:] {
+	if got := AutoName(newKey, local); got != newKey[len(newKey)-8:] {
 		t.Fatalf("foreign key named %q", got)
 	}
-	if got := AutoName(firstKey, nil, "desktop"); got != firstKey[len(firstKey)-8:] {
+	if got := AutoName(firstKey, nil); got != firstKey[len(firstKey)-8:] {
 		t.Fatalf("key named %q without a local key", got)
 	}
 }
@@ -264,7 +266,7 @@ func trustFixture(t *testing.T, secrets ...string) (Store, map[string][]byte) {
 
 func TestTrustRewrapsEverySecretAsBinary(t *testing.T) {
 	s, files := trustFixture(t, "token", "vpn.env", "mcp.json")
-	if err := s.Trust(context.Background(), TrustRequest{Name: "laptop", Recipient: newKey}); err != nil {
+	if err := s.Trust(context.Background(), []NamedRecipient{{Name: "laptop", Recipient: newKey}}); err != nil {
 		t.Fatal(err)
 	}
 	for path, before := range files {
@@ -284,9 +286,53 @@ func TestTrustRewrapsEverySecretAsBinary(t *testing.T) {
 	}
 }
 
+func TestTrustSeveralRewrapsOnce(t *testing.T) {
+	s, files := trustFixture(t, "token")
+	batch := []NamedRecipient{{Name: "laptop", Recipient: newKey}, {Name: "known", Recipient: firstKey}, {Name: "laptop-host", Recipient: sshKey}}
+	if err := s.Trust(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	config, err := os.ReadFile(s.configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recipients(t, config); got[newKey] != "laptop" || got[sshKey] != "laptop-host" || got[firstKey] == "known" {
+		t.Fatalf("recipients = %v", got)
+	}
+	token := filepath.Join(s.secretsDir(), "token")
+	after, err := os.ReadFile(token)
+	if err != nil || string(after) != string(files[token])+"+rewrapped" {
+		t.Fatalf("token = %q, %v; want it re-wrapped once", after, err)
+	}
+}
+
+func TestReadRecipient(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "key.pub")
+	for _, c := range []struct {
+		content string
+		want    agekey.Recipient
+	}{
+		{newKey + "\n", newKey},
+		{newKey + "\n" + firstKey + "\n", ""},
+		{"", ""},
+	} {
+		if err := os.WriteFile(path, []byte(c.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadRecipient(path)
+		if got != c.want || (err == nil) != (c.want != "") {
+			t.Errorf("ReadRecipient(%q) = %q, %v; want %q", c.content, got, err, c.want)
+		}
+	}
+	if _, err := ReadRecipient(filepath.Join(dir, "absent")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("ReadRecipient(absent) = %v", err)
+	}
+}
+
 func TestTrustFailureRestoresConfigAndSecrets(t *testing.T) {
 	s, files := trustFixture(t, "a", "broken", "c")
-	if err := s.Trust(context.Background(), TrustRequest{Name: "laptop", Recipient: newKey}); err == nil {
+	if err := s.Trust(context.Background(), []NamedRecipient{{Name: "laptop", Recipient: newKey}}); err == nil {
 		t.Fatal("Trust succeeded although re-wrapping secrets/broken failed")
 	}
 	for path, before := range files {

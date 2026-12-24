@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,28 +81,37 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	if commands == nil {
 		commands = []map[string]any{}
 	}
-	cfg, err := yaml.Marshal(map[string]any{
-		"flake":    "/nonexistent",
-		"platform": "nixos",
-		"attr":     "desktop",
-		"ssh_key":  filepath.Join(h.home, ".ssh", "id_ed25519"),
+	h.configure(map[string]any{
 		"hooks":    map[string]any{"post_switch": postSwitch},
 		"commands": commands,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(cfgPath, cfg, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv(config.EnvHome, h.home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(h.home, ".cache"))
-	t.Setenv(config.EnvConfig, cfgPath)
+	t.Setenv(config.EnvConfig, h.configPath())
 	t.Setenv(config.EnvFlakeDir, link)
 	t.Setenv("SOPS_AGE_KEY_FILE", "")
 	t.Chdir(filepath.Join(dir, "elsewhere"))
 	return h
+}
+
+func (h *harness) configPath() string { return filepath.Join(h.dir, "config.yaml") }
+
+func (h *harness) configure(settings map[string]any) {
+	h.t.Helper()
+	merged := map[string]any{
+		"flake":    "/nonexistent",
+		"platform": "nixos",
+		"attr":     "desktop",
+		"ssh_key":  filepath.Join(h.home, ".ssh", "id_ed25519"),
+	}
+	maps.Copy(merged, settings)
+	cfg, err := yaml.Marshal(merged)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(h.configPath(), cfg, 0o644); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *harness) run(stdin string, args ...string) (string, string, int) {
@@ -531,6 +541,50 @@ func TestWhoamiPipesIntoTrust(t *testing.T) {
 	h2.mustRun("", "trust", own)
 	if _, comments := h2.recipients(); comments[own] != own[len(own)-8:] {
 		t.Fatalf("foreign key auto-named %q", comments[own])
+	}
+}
+
+func TestWhoamiPrintsConfiguredRecipients(t *testing.T) {
+	requireTools(t, "sops", "age-keygen")
+	h := newHarness(t)
+	var recipients []map[string]string
+	var want strings.Builder
+	keys := map[string]string{}
+	for _, name := range []string{"desktop", "desktop-host"} {
+		key := filepath.Join(h.dir, name+".key")
+		command(t, "age-keygen", "-pq", "-o", key)
+		keys[name] = command(t, "age-keygen", "-y", key)
+		if err := os.WriteFile(key+".pub", []byte(keys[name]+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recipients = append(recipients, map[string]string{"name": name, "file": key + ".pub"})
+		want.WriteString(name + " " + keys[name] + "\n")
+	}
+	h.configure(map[string]any{"recipients": recipients})
+
+	whoami := h.mustRun("", "whoami")
+	if whoami != want.String() {
+		t.Fatalf("whoami printed %q, want %q", whoami, want.String())
+	}
+	h.mustRun(whoami, "trust")
+	_, comments := h.recipients()
+	for name, key := range keys {
+		if comments[key] != name {
+			t.Errorf("piped trust labelled %s as %q, want %q", key, comments[key], name)
+		}
+	}
+
+	h2 := newHarness(t)
+	h2.configure(map[string]any{"recipients": recipients})
+	h2.mustRun("", "trust", keys["desktop-host"])
+	if _, comments := h2.recipients(); comments[keys["desktop-host"]] != "desktop-host" {
+		t.Fatalf("own recipient auto-named %q", comments[keys["desktop-host"]])
+	}
+
+	missing := filepath.Join(h2.dir, "missing.pub")
+	h2.configure(map[string]any{"recipients": []map[string]string{{"name": "desktop", "file": missing}}})
+	if _, errOut, code := h2.run("", "whoami"); code != 1 || !strings.Contains(errOut, missing) {
+		t.Fatalf("whoami without the recipient file exited %d: %s", code, errOut)
 	}
 }
 

@@ -37,6 +37,19 @@
         };
     };
 
+    recipientType = lib.types.submodule {
+      options = {
+        name = lib.mkOption {
+          type = lib.types.strMatching "[A-Za-z0-9_-]+";
+          description = "The name `phix trust` files the recipient under in .sops.yaml.";
+        };
+        file = lib.mkOption {
+          type = lib.types.str;
+          description = "Absolute path of a readable file holding the recipient, as `age-keygen -y` prints it.";
+        };
+      };
+    };
+
     hookType = lib.types.submodule {
       options = {
         description = lib.mkOption {
@@ -112,6 +125,16 @@
         description = "Private ed25519 key whose age identity decrypts the flake's sops secrets.";
       };
 
+      recipients = lib.mkOption {
+        type = lib.types.listOf recipientType;
+        default = [];
+        description = ''
+          The age recipients of this machine's own identities, which
+          `phix whoami` prints one per line, ready to pipe into `phix trust`.
+          Without any, `phix whoami` derives one from `sshKey`.
+        '';
+      };
+
       commands = lib.mkOption {
         type = lib.types.listOf commandType;
         default = [];
@@ -148,7 +171,7 @@
       {
         home.packages = [cfg.package];
         xdg.configFile."phix/config.yaml".source = (pkgs.formats.yaml {}).generate "phix-config.yaml" {
-          inherit (cfg) flake platform attr commands;
+          inherit (cfg) flake platform attr recipients commands;
           ssh_key = cfg.sshKey;
           exec_path = lib.optional android "${pkgs.systemd}/bin";
           hooks = let

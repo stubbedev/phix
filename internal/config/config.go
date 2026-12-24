@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/stubbedev/phix/internal/sops"
 )
 
 const (
@@ -123,11 +125,17 @@ type Hook struct {
 	SecretEnv   []EnvVar
 }
 
+type RecipientFile struct {
+	Name string
+	File string
+}
+
 type Config struct {
 	Flake      string
 	Platform   Platform
 	Attr       string
 	SSHKey     string
+	Recipients []RecipientFile
 	ExecPath   []string
 	PreSwitch  []Hook
 	PostSwitch []Hook
@@ -170,13 +178,19 @@ type fileHook struct {
 	SecretEnv   map[string]string `yaml:"secret_env"`
 }
 
+type fileRecipient struct {
+	Name string `yaml:"name"`
+	File string `yaml:"file"`
+}
+
 type file struct {
-	Flake    string   `yaml:"flake"`
-	Platform string   `yaml:"platform"`
-	Attr     string   `yaml:"attr"`
-	SSHKey   string   `yaml:"ssh_key"`
-	ExecPath []string `yaml:"exec_path"`
-	Hooks    struct {
+	Flake      string          `yaml:"flake"`
+	Platform   string          `yaml:"platform"`
+	Attr       string          `yaml:"attr"`
+	SSHKey     string          `yaml:"ssh_key"`
+	Recipients []fileRecipient `yaml:"recipients"`
+	ExecPath   []string        `yaml:"exec_path"`
+	Hooks      struct {
 		PreSwitch  []fileHook `yaml:"pre_switch"`
 		PostSwitch []fileHook `yaml:"post_switch"`
 	} `yaml:"hooks"`
@@ -273,6 +287,9 @@ func Parse(data []byte, getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("exec_path entry %q is not an absolute path", dir)
 		}
 	}
+	if cfg.Recipients, err = parseRecipients(f.Recipients); err != nil {
+		return Config{}, err
+	}
 	if cfg.PreSwitch, err = parseHooks(preSwitchKey, f.Hooks.PreSwitch); err != nil {
 		return Config{}, err
 	}
@@ -285,6 +302,20 @@ func Parse(data []byte, getenv func(string) string) (Config, error) {
 	}
 	cfg.Commands = commands
 	return cfg, nil
+}
+
+func parseRecipients(in []fileRecipient) ([]RecipientFile, error) {
+	out := make([]RecipientFile, len(in))
+	for i, r := range in {
+		if !sops.TrustNamePattern.MatchString(r.Name) {
+			return nil, fmt.Errorf("recipient name %q must match %s", r.Name, sops.TrustNamePattern)
+		}
+		if !filepath.IsAbs(r.File) {
+			return nil, fmt.Errorf("recipient %q: file %q is not an absolute path", r.Name, r.File)
+		}
+		out[i] = RecipientFile(r)
+	}
+	return out, nil
 }
 
 func parseCommands(in []fileCommand) ([]Command, error) {
