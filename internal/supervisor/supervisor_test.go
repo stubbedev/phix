@@ -209,7 +209,16 @@ func (h *harness) uninstall(name string) {
 	}
 }
 
-func (h *harness) start() {
+func (h *harness) start(execPath ...string) {
+	h.t.Helper()
+	readyCh := make(chan error, 1)
+	h.supervise(execPath, func(err error) { readyCh <- err })
+	if err := <-readyCh; err != nil {
+		h.t.Fatalf("supervisor did not become ready: %v", err)
+	}
+}
+
+func (h *harness) supervise(execPath []string, ready func(error)) {
 	h.t.Helper()
 	self, err := os.Executable()
 	if err != nil {
@@ -217,13 +226,9 @@ func (h *harness) start() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel, h.done = cancel, make(chan error, 1)
-	readyCh := make(chan error, 1)
 	go func() {
-		h.done <- Supervise(ctx, h.layout, Program{Executable: self}, os.Environ(), func(err error) { readyCh <- err })
+		h.done <- Supervise(ctx, h.layout, Program{Executable: self, ExecPath: execPath}, os.Environ(), ready)
 	}()
-	if err := <-readyCh; err != nil {
-		h.t.Fatalf("supervisor did not become ready: %v", err)
-	}
 	h.t.Cleanup(h.stop)
 }
 
@@ -601,6 +606,96 @@ func TestShutdownStopsEverything(t *testing.T) {
 	h.stop()
 }
 
+func TestReadinessIsReportedWhileAServiceRuns(t *testing.T) {
+	h := newHarness(t)
+	h.install("app.service", "[Service]\nExecStart=/bin/sh -c 'echo up > %h/running; exec sleep 3600'\n", "default.target")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	inheritable, err := syscall.Dup(int(w.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	report := ReadyReporter(os.NewFile(uintptr(inheritable), "ready"))
+	serviceRuns := make(chan struct{})
+	h.supervise(nil, func(err error) {
+		<-serviceRuns
+		report(err)
+	})
+	h.waitFile("running", func(c string) bool { return c != "" })
+	close(serviceRuns)
+	if started, err := awaitReady(r, h.layout, os.Getpid(), 5*time.Second); err != nil || !started {
+		t.Errorf("awaitReady = %v, %v; want the supervisor's readiness although app.service runs", started, err)
+	}
+}
+
+func TestTheSupervisorDoesNotInheritTheCallersDescriptors(t *testing.T) {
+	h := newHarness(t)
+	callers, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callers.Close()
+	inheritable, err := syscall.Dup(int(callers.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(inheritable)
+	program := filepath.Join(t.TempDir(), "phix")
+	script := fmt.Sprintf("#!/bin/sh\nif [ -e /dev/fd/%d ]; then echo 'error: inherited' >&3; else echo ready >&3; fi\n", inheritable)
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if started, err := spawn(h.layout, Program{Executable: program}); err != nil || !started {
+		t.Errorf("spawn = %v, %v; want a supervisor without descriptor %d of its caller", started, err, inheritable)
+	}
+}
+
+func TestStartupFailuresShowTheLogs(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		exits bool
+		want  string
+	}{
+		{name: "hang", want: "to become ready"},
+		{name: "exit", exits: true, want: "exited during startup"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			if err := h.layout.prepare(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(h.layout.Stderr(), []byte("panic: boom\n"), stderrMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := newJournal(h.layout.LogDir(), time.Now).Append(SupervisorLog, "2 units loaded"); err != nil {
+				t.Fatal(err)
+			}
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			if c.exits {
+				w.Close()
+			}
+			_, err = awaitReady(r, h.layout, 4242, 50*time.Millisecond)
+			if err == nil {
+				t.Fatal("awaitReady succeeded without a report")
+			}
+			for _, want := range []string{c.want, "pid 4242", "panic: boom", "2 units loaded"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error lacks %q: %v", want, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSecondSupervisorReportsRunning(t *testing.T) {
 	h := newHarness(t)
 	h.start()
@@ -842,19 +937,6 @@ func TestNamedExitStatusAndExecPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.install("tmpfiles.service", "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=phix-datafail\nSuccessExitStatus=DATAERR\n", "default.target")
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel, h.done = cancel, make(chan error, 1)
-	readyCh := make(chan error, 1)
-	go func() {
-		h.done <- Supervise(ctx, h.layout, Program{Executable: self, ExecPath: []string{bin}}, os.Environ(), func(err error) { readyCh <- err })
-	}()
-	if err := <-readyCh; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(h.stop)
+	h.start(bin)
 	h.waitState("tmpfiles.service", StateActive, SubExited)
 }

@@ -19,7 +19,9 @@ const (
 	readyErrorPrefix = "error: "
 	readyTimeout     = 2 * time.Minute
 	readyFD          = 3
+	openDescriptors  = "/dev/fd"
 	stderrMode       = 0o600
+	startupLogLines  = 10
 )
 
 func (c Client) Ping(ctx context.Context) error {
@@ -64,6 +66,10 @@ func spawn(layout Layout, program Program) (bool, error) {
 		ExtraFiles:  []*os.File{w},
 		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
 	}
+	if err := keepDescriptorsFromChildren(); err != nil {
+		w.Close()
+		return false, err
+	}
 	startErr := cmd.Start()
 	w.Close()
 	if startErr != nil {
@@ -73,12 +79,38 @@ func spawn(layout Layout, program Program) (bool, error) {
 	if err := cmd.Process.Release(); err != nil {
 		return false, fmt.Errorf("detaching the supervisor (pid %d): %w", pid, err)
 	}
-	if err := r.SetReadDeadline(time.Now().Add(readyTimeout)); err != nil {
+	return awaitReady(r, layout, pid, readyTimeout)
+}
+
+func keepDescriptorsFromChildren() error {
+	dir, err := os.Open(openDescriptors)
+	if err != nil {
+		return fmt.Errorf("listing the open descriptors: %w", err)
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return fmt.Errorf("listing the open descriptors: %w", err)
+	}
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
+		if err != nil {
+			return fmt.Errorf("listing the open descriptors: %w", err)
+		}
+		if fd > syscall.Stderr {
+			syscall.CloseOnExec(fd)
+		}
+	}
+	return nil
+}
+
+func awaitReady(r *os.File, layout Layout, pid int, timeout time.Duration) (bool, error) {
+	if err := r.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return false, fmt.Errorf("waiting for the supervisor: %w", err)
 	}
 	msg, err := io.ReadAll(r)
 	if err != nil {
-		return false, fmt.Errorf("waiting for the supervisor (pid %d) to become ready: %w", pid, err)
+		return false, fmt.Errorf("waiting for the supervisor (pid %d) to become ready: %w%s", pid, err, startupLogs(layout))
 	}
 	switch reply := strings.TrimSpace(string(msg)); reply {
 	case readyOK:
@@ -86,13 +118,29 @@ func spawn(layout Layout, program Program) (bool, error) {
 	case readyRunning:
 		return false, nil
 	case "":
-		return false, fmt.Errorf("the supervisor (pid %d) exited during startup; see %s", pid, layout.Stderr())
+		return false, fmt.Errorf("the supervisor (pid %d) exited during startup%s", pid, startupLogs(layout))
 	default:
 		return false, fmt.Errorf("the supervisor failed to start: %s", strings.TrimPrefix(reply, readyErrorPrefix))
 	}
 }
 
+func startupLogs(layout Layout) string {
+	var b strings.Builder
+	for _, path := range []string{layout.Stderr(), logPath(layout.LogDir(), SupervisorLog)} {
+		lines, err := tail(path, startupLogLines)
+		if err != nil {
+			lines = []string{err.Error()}
+		}
+		fmt.Fprintf(&b, "\nlast lines of %s:", path)
+		for _, l := range lines {
+			b.WriteString("\n  " + l)
+		}
+	}
+	return b.String()
+}
+
 func ReadyReporter(f *os.File) func(error) {
+	syscall.CloseOnExec(int(f.Fd()))
 	return func(err error) {
 		reply := readyOK
 		switch {
