@@ -86,16 +86,24 @@ func configuredRecipients(files []config.RecipientFile) ([]sops.NamedRecipient, 
 
 func (a *App) trustCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "trust [name] <recipient>",
+		Use:   "trust [[name] <recipient>]",
 		Short: "Add a sops age recipient to " + sops.ConfigFile + " and re-wrap " + sops.SecretsDir + "/*",
 		Long: "Add a sops age recipient to " + sops.ConfigFile + " and re-wrap every file under " + sops.SecretsDir + `/.
 
 A recipient is an age key (age1…), a post-quantum age key (age1pq1…, from
 age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
 
+  phix trust                    enroll this machine: trust every recipient phix whoami prints
   phix trust <name> <recipient>
   phix trust <recipient>        name it as phix whoami does if the key is ours, else the key's last 8 characters
-  cmd | phix trust              read "<name> <recipient>" lines from stdin, e.g. ssh other phix whoami | phix trust`,
+  cmd | phix trust              read "<name> <recipient>" lines from stdin, e.g. ssh other phix whoami | phix trust
+
+Re-wrapping decrypts every secret, so it only works on a machine that already
+can. Enroll one that cannot from itself, through one that can:
+
+  ` + sops.EnrollThroughOther + `
+
+The change is then in the other machine's checkout; commit and push it there.`,
 		GroupID:           groupMaintain,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -103,7 +111,7 @@ age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
 			if err != nil {
 				return err
 			}
-			recipients, err := sops.ParseTrustArgs(args, a.console.Stdin, a.terminal.StdinTTY)
+			recipients, err := a.recipientsToTrust(cfg, args)
 			if err != nil {
 				return err
 			}
@@ -118,6 +126,13 @@ age-keygen -pq) or an SSH public key (ssh-ed25519 AAAA…, quoted or not).
 			return a.store(cfg).Trust(cmd.Context(), recipients)
 		},
 	}
+}
+
+func (a *App) recipientsToTrust(cfg config.Config, args []string) ([]sops.NamedRecipient, error) {
+	if len(args) == 0 && a.terminal.StdinTTY {
+		return ownRecipients(cfg)
+	}
+	return sops.ParseTrustArgs(args, a.console.Stdin)
 }
 
 func autoName(cfg config.Config, recipient agekey.Recipient) (string, error) {

@@ -117,22 +117,21 @@ func TestParseTrustArgs(t *testing.T) {
 	cases := []struct {
 		args  []string
 		stdin string
-		tty   bool
 		want  []NamedRecipient
 	}{
-		{[]string{"n", newKey}, "", true, []NamedRecipient{{Name: "n", Recipient: newKey}}},
-		{[]string{newKey}, "", true, []NamedRecipient{{Recipient: newKey}}},
-		{[]string{strings.ToUpper(newKey)}, "", true, []NamedRecipient{{Recipient: newKey}}},
-		{nil, "host " + newKey + "\n\nother " + firstKey + "\n", false, []NamedRecipient{{Name: "host", Recipient: newKey}, {Name: "other", Recipient: firstKey}}},
-		{nil, newKey, false, []NamedRecipient{{Recipient: newKey}}},
-		{[]string{"n", sshKey + " me@host"}, "", true, []NamedRecipient{{Name: "n", Recipient: sshKey}}},
-		{append([]string{"n"}, strings.Fields(sshKey+" me@host")...), "", true, []NamedRecipient{{Name: "n", Recipient: sshKey}}},
-		{strings.Fields(sshKey + " me@host"), "", true, []NamedRecipient{{Recipient: sshKey}}},
-		{nil, "host " + sshKey + " me@host\n", false, []NamedRecipient{{Name: "host", Recipient: sshKey}}},
-		{nil, sshKey + "\n", false, []NamedRecipient{{Recipient: sshKey}}},
+		{[]string{"n", newKey}, "", []NamedRecipient{{Name: "n", Recipient: newKey}}},
+		{[]string{newKey}, "", []NamedRecipient{{Recipient: newKey}}},
+		{[]string{strings.ToUpper(newKey)}, "", []NamedRecipient{{Recipient: newKey}}},
+		{nil, "host " + newKey + "\n\nother " + firstKey + "\n", []NamedRecipient{{Name: "host", Recipient: newKey}, {Name: "other", Recipient: firstKey}}},
+		{nil, newKey, []NamedRecipient{{Recipient: newKey}}},
+		{[]string{"n", sshKey + " me@host"}, "", []NamedRecipient{{Name: "n", Recipient: sshKey}}},
+		{append([]string{"n"}, strings.Fields(sshKey+" me@host")...), "", []NamedRecipient{{Name: "n", Recipient: sshKey}}},
+		{strings.Fields(sshKey + " me@host"), "", []NamedRecipient{{Recipient: sshKey}}},
+		{nil, "host " + sshKey + " me@host\n", []NamedRecipient{{Name: "host", Recipient: sshKey}}},
+		{nil, sshKey + "\n", []NamedRecipient{{Recipient: sshKey}}},
 	}
 	for _, c := range cases {
-		got, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin), c.tty)
+		got, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin))
 		if err != nil || !slices.Equal(got, c.want) {
 			t.Errorf("ParseTrustArgs(%v, %q) = %+v, %v; want %+v", c.args, c.stdin, got, err, c.want)
 		}
@@ -140,19 +139,18 @@ func TestParseTrustArgs(t *testing.T) {
 	for _, c := range []struct {
 		args  []string
 		stdin string
-		tty   bool
 	}{
-		{nil, "", true},
-		{nil, "\n", false},
-		{[]string{"k"}, "", true},
-		{[]string{"n", "k"}, "", true},
-		{[]string{"a", "b", "c"}, "", true},
-		{[]string{"n", "ssh-rsa", "AAAAB3NzaC1yc2EAAAADAQABAAABAQC"}, "", true},
-		{nil, "host not-a-key\n", false},
-		{nil, "host " + newKey + "\nnot-a-key\n", false},
+		{nil, ""},
+		{nil, "\n"},
+		{[]string{"k"}, ""},
+		{[]string{"n", "k"}, ""},
+		{[]string{"a", "b", "c"}, ""},
+		{[]string{"n", "ssh-rsa", "AAAAB3NzaC1yc2EAAAADAQABAAABAQC"}, ""},
+		{nil, "host not-a-key\n"},
+		{nil, "host " + newKey + "\nnot-a-key\n"},
 	} {
-		if _, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin), c.tty); !usage.Is(err) {
-			t.Errorf("ParseTrustArgs(%v, %q, tty=%v) = %v, want a usage error", c.args, c.stdin, c.tty, err)
+		if _, err := ParseTrustArgs(c.args, strings.NewReader(c.stdin)); !usage.Is(err) {
+			t.Errorf("ParseTrustArgs(%v, %q) = %v, want a usage error", c.args, c.stdin, err)
 		}
 	}
 }

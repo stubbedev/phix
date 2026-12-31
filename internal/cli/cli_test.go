@@ -89,7 +89,10 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(h.home, ".cache"))
 	t.Setenv(config.EnvConfig, h.configPath())
 	t.Setenv(config.EnvFlakeDir, link)
-	t.Setenv("SOPS_AGE_KEY_FILE", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h.home, ".config"))
+	for _, name := range []string{"SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY_CMD", "SOPS_AGE_SSH_PRIVATE_KEY_FILE"} {
+		t.Setenv(name, "")
+	}
 	t.Chdir(filepath.Join(dir, "elsewhere"))
 	return h
 }
@@ -116,8 +119,13 @@ func (h *harness) configure(settings map[string]any) {
 
 func (h *harness) run(stdin string, args ...string) (string, string, int) {
 	h.t.Helper()
+	return h.runOn(Terminal{}, stdin, args...)
+}
+
+func (h *harness) runOn(terminal Terminal, stdin string, args ...string) (string, string, int) {
+	h.t.Helper()
 	var out, errOut bytes.Buffer
-	app := New(proc.Streams{Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errOut}, Terminal{})
+	app := New(proc.Streams{Stdin: strings.NewReader(stdin), Stdout: &out, Stderr: &errOut}, terminal)
 	code := app.Run(context.Background(), args)
 	return out.String(), errOut.String(), code
 }
@@ -541,6 +549,46 @@ func TestWhoamiPipesIntoTrust(t *testing.T) {
 	h2.mustRun("", "trust", own)
 	if _, comments := h2.recipients(); comments[own] != own[len(own)-8:] {
 		t.Fatalf("foreign key auto-named %q", comments[own])
+	}
+}
+
+func TestTrustEnrollsThisMachine(t *testing.T) {
+	requireTools(t, "sops", "age-keygen")
+	h := newHarness(t)
+	shared := filepath.Join(h.dir, "shared.key")
+	command(t, "age-keygen", "-o", shared)
+	h.mustRun("", "trust", "shared", command(t, "age-keygen", "-y", shared))
+	h.mustRun("hunter2\n", "secret", "set", "token")
+
+	own := filepath.Join(h.dir, "own.key")
+	command(t, "age-keygen", "-o", own)
+	recipient := command(t, "age-keygen", "-y", own)
+	if err := os.WriteFile(own+".pub", []byte(recipient+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.configure(map[string]any{"recipients": []map[string]string{{"name": "laptop", "file": own + ".pub"}}})
+	terminal := Terminal{StdinTTY: true}
+
+	before, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile))
+	t.Setenv("SOPS_AGE_KEY_FILE", own)
+	if _, errOut, code := h.runOn(terminal, "", "trust"); code != 1 || !strings.Contains(errOut, sops.EnrollThroughOther) {
+		t.Fatalf("trust on a machine that cannot decrypt exited %d:\n%s", code, errOut)
+	}
+	if now, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile)); !bytes.Equal(now, before) {
+		t.Fatal("a failed trust changed " + sops.ConfigFile)
+	}
+
+	t.Setenv("SOPS_AGE_KEY_FILE", shared)
+	if out, errOut, code := h.runOn(terminal, "", "trust"); code != 0 || !strings.Contains(out, "Trusted laptop across 1 secret file(s)") {
+		t.Fatalf("trust exited %d:\n%s\n%s", code, out, errOut)
+	}
+	if _, comments := h.recipients(); comments[recipient] != "laptop" {
+		t.Fatalf("own recipient labelled %q, want laptop", comments[recipient])
+	}
+	t.Setenv("SOPS_AGE_KEY_FILE", own)
+	token := filepath.Join(h.flake, sops.SecretsDir, "token")
+	if got := command(t, "sops", "--decrypt", "--input-type", "binary", "--output-type", "binary", token); got != "hunter2" {
+		t.Fatalf("the enrolled machine decrypts %q", got)
 	}
 }
 

@@ -13,7 +13,7 @@ phix diff --inputs [rev]  # flake input changes since a git revision (default: H
 phix generations   # running and boot generations, versions, closure sizes
 phix secret        # edit, set or rotate a sops secret under secrets/
 phix whoami        # this machine's age recipients, one "<name> <recipient>" line each
-phix trust         # add an age, post-quantum age or ssh-ed25519 recipient and re-wrap secrets/*
+phix trust         # enroll this machine, or add a given recipient, and re-wrap secrets/*
 phix mcp           # MCP server for nixpkgs, options, flakes, caches and docs
 phix service       # run home-manager's systemd user units on Android
 phix help          # every verb
@@ -116,7 +116,10 @@ otherwise derives one from the SSH key in-process, so `age` and `ssh-to-age` are
 only needed by the test suite, which checks the conversion against `ssh-to-age`.
 `trust` reads as many `<name> <recipient>` lines as it is piped and re-wraps
 once, so `ssh other phix whoami | phix trust` trusts all of a machine's
-identities.
+identities. Without arguments, at a terminal, it trusts those of the machine it
+runs on. Re-wrapping decrypts every secret, so a machine that cannot decrypt yet
+is enrolled through one that can: `phix whoami | ssh other phix trust`, then
+commit and push on that one.
 
 ## Home Manager
 

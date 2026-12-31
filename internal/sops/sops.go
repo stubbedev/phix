@@ -40,6 +40,8 @@ const (
 	verbUpdateKeys = "updatekeys"
 	flagYes        = "--yes"
 	stdinPath      = "/dev/stdin"
+
+	EnrollThroughOther = "phix whoami | ssh <machine> phix trust"
 )
 
 var (
@@ -229,16 +231,13 @@ type NamedRecipient struct {
 
 func (r NamedRecipient) String() string { return r.Name + " " + string(r.Recipient) }
 
-func ParseTrustArgs(args []string, stdin io.Reader, stdinTTY bool) ([]NamedRecipient, error) {
+func ParseTrustArgs(args []string, stdin io.Reader) ([]NamedRecipient, error) {
 	if len(args) > 0 {
 		recipient, err := parseTrustTokens(args)
 		if err != nil {
 			return nil, err
 		}
 		return []NamedRecipient{recipient}, nil
-	}
-	if stdinTTY {
-		return nil, usage.Errorf("trust needs a recipient: phix trust [name] <recipient>, or pipe '<name> <recipient>' lines in (e.g. ssh other phix whoami | phix trust)")
 	}
 	var recipients []NamedRecipient
 	lines := bufio.NewScanner(stdin)
@@ -347,6 +346,7 @@ func (s Store) Trust(ctx context.Context, recipients []NamedRecipient) error {
 			return fmt.Errorf("trust: %w; rolling back also failed: %w", err, restoreErr)
 		}
 		s.Console.Log().Warn("trust: rolled back %s and %s/", ConfigFile, SecretsDir)
+		s.Console.Log().Warn("trust: only a machine that can decrypt %s/ can re-wrap it; to enroll this one through such a machine: %s", SecretsDir, EnrollThroughOther)
 		return fmt.Errorf("trust: %w", err)
 	}
 
