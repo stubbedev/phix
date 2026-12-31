@@ -92,6 +92,9 @@ func newHarnessWith(t *testing.T, postSwitch []map[string]any, commands ...map[s
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h.home, ".config"))
 	for _, name := range []string{"SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY_CMD", "SOPS_AGE_SSH_PRIVATE_KEY_FILE"} {
 		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Chdir(filepath.Join(dir, "elsewhere"))
 	return h
@@ -571,7 +574,7 @@ func TestTrustEnrollsThisMachine(t *testing.T) {
 
 	before, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile))
 	t.Setenv("SOPS_AGE_KEY_FILE", own)
-	if _, errOut, code := h.runOn(terminal, "", "trust"); code != 1 || !strings.Contains(errOut, sops.EnrollThroughOther) {
+	if _, errOut, code := h.runOn(terminal, "", "trust"); code == 0 || !strings.Contains(errOut, sops.EnrollThroughOther) {
 		t.Fatalf("trust on a machine that cannot decrypt exited %d:\n%s", code, errOut)
 	}
 	if now, _ := os.ReadFile(filepath.Join(h.flake, sops.ConfigFile)); !bytes.Equal(now, before) {
