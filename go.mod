@@ -3,8 +3,8 @@ module github.com/stubbedev/phix
 go 1.27.5
 
 require (
-	github.com/coreos/go-systemd/v22 v22.7.0
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/coreos/go-systemd/v22 v22.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	go.yaml.in/yaml/v3 v3.0.6
